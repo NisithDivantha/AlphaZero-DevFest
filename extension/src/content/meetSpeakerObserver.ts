@@ -336,6 +336,12 @@ class MeetSpeakerObserver {
         participantSet.add(selfDisplayName);
       }
 
+      // Also scan presentation headers, profile avatars, and "More options for <Name>" controls
+      // so remote participants who are screen-sharing or off-grid are always detected.
+      for (const extraName of this.discoverSupplementaryParticipants(docs)) {
+        participantSet.add(extraName);
+      }
+
       this.knownParticipants = Array.from(participantSet).sort((a, b) => a.localeCompare(b));
 
       const nextSpeakers = Array.from(speakingNames).sort((a, b) => a.localeCompare(b));
@@ -541,22 +547,105 @@ class MeetSpeakerObserver {
     return false;
   }
 
+  private discoverSupplementaryParticipants(docs: Document[]): string[] {
+    const found = new Set<string>();
+
+    const addIfValid = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const cleaned = raw
+        .replace(/^More options for\s+/i, '')
+        .replace(/\s*\(you(?:,\s*presenting)?\)\s*$/i, '')
+        .replace(/\s*\(presenting\)\s*$/i, '')
+        .replace(/\s+is presenting$/i, '')
+        .trim();
+      if (cleaned && cleaned.toLowerCase() !== 'you' && this.isPlausibleName(cleaned)) {
+        found.add(cleaned);
+      }
+    };
+
+    for (const doc of docs) {
+      // 1. "More options for <Name>" buttons exist on both normal tiles and presentation tiles
+      doc
+        .querySelectorAll<HTMLElement>('[aria-label^="More options for " i]')
+        .forEach((el) => addIfValid(el.getAttribute('aria-label')));
+
+      // 2. "<Name> is presenting" badges
+      doc
+        .querySelectorAll<HTMLElement>('[aria-label$=" is presenting" i]')
+        .forEach((el) => addIfValid(el.getAttribute('aria-label')));
+
+      // 3. Presentation header headings like "Nisith Diss (Presenting)"
+      doc.querySelectorAll<HTMLElement>('[role="heading"]').forEach((el) => {
+        const text = el.textContent?.trim() ?? '';
+        if (/\(presenting\)$/i.test(text)) {
+          addIfValid(text);
+        }
+      });
+
+      // 4. Presenter / participant profile images carrying title="<Name>"
+      doc
+        .querySelectorAll<HTMLImageElement>('img[alt="User profile picture"][title]')
+        .forEach((img) => addIfValid(img.getAttribute('title')));
+    }
+
+    return Array.from(found);
+  }
+
   private extractParticipantName(tileEl: HTMLElement): { name: string | null; isSelf: boolean } {
     let rawName: string | null = null;
-    let matchedSelfAttr = false;
+    let matchedSelfSignal = Boolean(
+      tileEl.querySelector(
+        '[aria-label*="Backgrounds and effects" i], [aria-label*="Reframe" i], [aria-label*="Apply visual effects" i]',
+      ),
+    );
 
-    // 1. Explicit Google Meet self-name / participant name element
+    // 1. Explicit Google Meet self-name element
     const selfNameEl = tileEl.querySelector<HTMLElement>('[data-self-name]');
     if (selfNameEl && !this.isIconOrControlElement(selfNameEl)) {
       const candidate =
         selfNameEl.textContent?.trim() || selfNameEl.getAttribute('data-self-name')?.trim() || '';
       if (candidate && this.isPlausibleName(candidate)) {
         rawName = candidate;
-        matchedSelfAttr = true;
+        matchedSelfSignal = true;
       }
     }
 
-    // 2. Visible non-button, non-icon leaf text nodes inside the tile
+    // 2. Meet's reliable "More options for <Name>" action button present on normal & presentation tiles
+    if (!rawName) {
+      const moreOpts = tileEl.querySelector<HTMLElement>('[aria-label^="More options for " i]');
+      const label = moreOpts?.getAttribute('aria-label')?.trim() ?? '';
+      const extracted = label.replace(/^More options for\s+/i, '').trim();
+      if (extracted && this.isPlausibleName(extracted)) {
+        rawName = extracted;
+      }
+    }
+
+    // 3. Google Meet's <span class="notranslate"> participant name badge
+    if (!rawName) {
+      const notranslateNodes = tileEl.querySelectorAll<HTMLElement>('span.notranslate');
+      for (const el of notranslateNodes) {
+        if (el.children.length > 0) continue;
+        if (this.isIconOrControlElement(el)) continue;
+        const text = el.textContent?.trim() ?? '';
+        if (this.isPlausibleName(text)) {
+          rawName = text;
+          break;
+        }
+      }
+    }
+
+    // 4. "<Name> is presenting" indicator on screen-share tiles
+    if (!rawName) {
+      const presentingEl = tileEl.querySelector<HTMLElement>('[aria-label$=" is presenting" i]');
+      const extracted = (presentingEl?.getAttribute('aria-label') ?? '')
+        .replace(/\s+is presenting$/i, '')
+        .trim();
+      if (extracted && this.isPlausibleName(extracted)) {
+        rawName = extracted;
+      }
+    }
+
+    // 5. Visible non-button, non-icon leaf text nodes inside the tile
     //    Prefer the bottom-left name badge area where Google Meet renders participant names.
     if (!rawName) {
       const tileRect = tileEl.getBoundingClientRect();
@@ -587,7 +676,7 @@ class MeetSpeakerObserver {
       }
     }
 
-    // 3. Fallback to non-control aria-label if no visible text node matched
+    // 6. Fallback to non-control aria-label if no visible text node matched
     if (!rawName) {
       const labelledNodes = tileEl.querySelectorAll<HTMLElement>('[aria-label]');
       for (const el of labelledNodes) {
@@ -603,7 +692,7 @@ class MeetSpeakerObserver {
     if (!rawName) return { name: null, isSelf: false };
 
     const isSelf =
-      matchedSelfAttr ||
+      matchedSelfSignal ||
       /\(you(?:,\s*presenting)?\)/i.test(rawName) ||
       /^you$/i.test(rawName) ||
       (Boolean(this.detectedLocalUserName) &&
@@ -681,49 +770,101 @@ class MeetSpeakerObserver {
       return true;
     }
 
-    // 2. Animated 3-bar sound-level indicator (strictly narrow vertical equalizer bars, never buttons/icons)
-    const barContainers = tileEl.querySelectorAll<HTMLElement>('[jscontroller], [role="img"], div');
-    for (const container of barContainers) {
+    // 2. Google Meet 3-bar sound equalizer (sprite-sheet bars animated via background-position-x / animation-name)
+    //    Meet keeps the 3 bar divs at fixed 1em height and shifts background-position-x away from 0 when speaking.
+    const equalizerCandidates = new Set<HTMLElement>();
+    tileEl.querySelectorAll<HTMLElement>('[jsname="QgSmzd"], .IisKdb').forEach((el) => {
+      equalizerCandidates.add(el);
+    });
+    tileEl.querySelectorAll<HTMLElement>('[jscontroller], [role="img"], div').forEach((el) => {
+      if (el.children.length === 3) {
+        equalizerCandidates.add(el);
+      }
+    });
+
+    for (const container of equalizerCandidates) {
       if (container.children.length !== 3) continue;
       if (container.closest('button, [role="button"], [role="menu"]')) continue;
       if (container.querySelector('button, svg, img')) continue;
       if ((container.textContent?.trim().length ?? 0) > 0) continue;
 
+      const containerStyle = view.getComputedStyle(container);
+      if (
+        containerStyle.display === 'none' ||
+        containerStyle.visibility === 'hidden' ||
+        parseFloat(containerStyle.opacity) === 0
+      ) {
+        continue;
+      }
+
       const rect = container.getBoundingClientRect();
-      if (rect.width < 8 || rect.width > 42 || rect.height < 8 || rect.height > 42) continue;
+      if (rect.width < 8 || rect.width > 52 || rect.height < 8 || rect.height > 52) continue;
 
       let validBarCount = 0;
-      let activeBars = 0;
+      let spriteActive = false;
+      let heightOrScaleActive = false;
       const heights: number[] = [];
 
       for (const child of Array.from(container.children)) {
         const el = child as HTMLElement;
         const cRect = el.getBoundingClientRect();
-        // Genuine Meet equalizer bars are thin vertical pills (1.5px..7px wide)
-        if (cRect.width < 1.5 || cRect.width > 7 || cRect.height < 1.5 || cRect.height > 26) {
+        // Genuine Meet equalizer bars are thin vertical strips (1.5px..9px wide)
+        if (cRect.width < 1.5 || cRect.width > 9 || cRect.height < 1.5 || cRect.height > 32) {
           break;
         }
         validBarCount += 1;
         heights.push(cRect.height);
 
         const style = view.getComputedStyle(el);
+        const bgPosX = parseFloat(style.backgroundPositionX);
+        const hasSpriteShift = Number.isFinite(bgPosX) && Math.abs(bgPosX) >= 1;
+        const hasCssAnim = Boolean(style.animationName && style.animationName !== 'none');
         const hasScaleTransform =
           style.transform !== 'none' && style.transform !== 'matrix(1, 0, 0, 1, 0, 0)';
-        if (cRect.height >= 7.5 || hasScaleTransform) {
-          activeBars += 1;
+
+        if (hasSpriteShift || hasCssAnim) {
+          spriteActive = true;
+        }
+        if (hasScaleTransform) {
+          heightOrScaleActive = true;
         }
       }
 
       if (validBarCount === 3) {
+        if (spriteActive || heightOrScaleActive) {
+          return true;
+        }
         const maxH = Math.max(...heights);
         const minH = Math.min(...heights);
-        if (activeBars >= 1 && (maxH >= 8 || maxH - minH >= 2.5)) {
+        if (maxH >= 8 && maxH - minH >= 2.5) {
           return true;
         }
       }
     }
 
-    // 3. Google Meet active-speaker outline / border / box-shadow highlight ring
+    // 3. Google Meet speaking tile class (`kssMZb`) and animated avatar speaking ring (`DYfzY` ::after scale)
+    const activeWrapper = tileEl.querySelector<HTMLElement>('.kssMZb');
+    if (activeWrapper) {
+      const wStyle = view.getComputedStyle(activeWrapper);
+      if (wStyle.display !== 'none' && wStyle.visibility !== 'hidden') {
+        return true;
+      }
+    }
+
+    const avatarPulseNodes = tileEl.querySelectorAll<HTMLElement>('[jsname="QgSmzd"]');
+    for (const node of avatarPulseNodes) {
+      if (node.children.length !== 0) continue;
+      const afterStyle = view.getComputedStyle(node, '::after');
+      if (
+        afterStyle.transform &&
+        afterStyle.transform !== 'none' &&
+        afterStyle.transform !== 'matrix(1, 0, 0, 1, 0, 0)'
+      ) {
+        return true;
+      }
+    }
+
+    // 4. Google Meet active-speaker outline / border / box-shadow highlight ring
     //    (Never treat static dark-teal camera-off avatar backgrounds as speaking!)
     const ringCandidates: HTMLElement[] = [
       tileEl,

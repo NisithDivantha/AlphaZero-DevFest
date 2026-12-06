@@ -47,6 +47,12 @@ function sendToBackground(message: OffscreenToBackgroundMessage): void {
  * - A 15-second stop/restart MediaRecorder so every uploaded chunk is a valid standalone WebM file.
  * - A continuous MediaRecorder on the same MediaStream to retain full-session audio for finalization.
  */
+interface UploadStatsReporter {
+  onUploadStart: () => void;
+  onUploadComplete: (tokensUsed: number, serverTotalTokens?: number, serverClipsSent?: number) => void;
+  onUploadEnd: () => void;
+}
+
 class IndependentTrackRecorder {
   public readonly track: TrackType;
   private readonly stream: MediaStream;
@@ -54,8 +60,11 @@ class IndependentTrackRecorder {
   private readonly apiBaseUrl: string;
   private readonly startedAtMs: number;
   private readonly mimeType: string;
+  private readonly statsReporter: UploadStatsReporter;
 
   private isRunning = false;
+  private isMuted = false;
+  private hadUnmutedAudioInSlice = true;
   private chunkRecorder: MediaRecorder | null = null;
   private chunkTimer: number | null = null;
   private fullRecorder: MediaRecorder | null = null;
@@ -68,6 +77,8 @@ class IndependentTrackRecorder {
     sessionId: string;
     apiBaseUrl: string;
     startedAtMs: number;
+    initialMuted?: boolean;
+    statsReporter: UploadStatsReporter;
   }) {
     this.track = params.track;
     this.stream = params.stream;
@@ -75,6 +86,16 @@ class IndependentTrackRecorder {
     this.apiBaseUrl = params.apiBaseUrl;
     this.startedAtMs = params.startedAtMs;
     this.mimeType = selectSupportedMimeType();
+    this.isMuted = Boolean(params.initialMuted);
+    this.hadUnmutedAudioInSlice = !this.isMuted;
+    this.statsReporter = params.statsReporter;
+  }
+
+  public setMuted(muted: boolean): void {
+    this.isMuted = muted;
+    if (!muted) {
+      this.hadUnmutedAudioInSlice = true;
+    }
   }
 
   public start(): void {
@@ -102,6 +123,7 @@ class IndependentTrackRecorder {
       Number(((Date.now() - this.startedAtMs) / 1000).toFixed(2)),
     );
     const sliceParts: Blob[] = [];
+    this.hadUnmutedAudioInSlice = !this.isMuted;
 
     const recorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
     this.chunkRecorder = recorder;
@@ -113,7 +135,8 @@ class IndependentTrackRecorder {
     };
 
     recorder.onstop = () => {
-      if (sliceParts.length > 0) {
+      const shouldUpload = this.track === 'remote' || this.hadUnmutedAudioInSlice;
+      if (shouldUpload && sliceParts.length > 0) {
         const chunkBlob = new Blob(sliceParts, { type: this.mimeType });
         if (chunkBlob.size > 512) {
           const uploadPromise = this.uploadChunk(chunkBlob, chunkStartSec);
@@ -143,6 +166,7 @@ class IndependentTrackRecorder {
     formData.append('track', this.track);
     formData.append('chunk_start_sec', String(chunkStartSec));
 
+    this.statsReporter.onUploadStart();
     try {
       const response = await fetch(
         `${this.apiBaseUrl}/api/sessions/${this.sessionId}/transcribe-chunk`,
@@ -164,7 +188,15 @@ class IndependentTrackRecorder {
 
       const payload = (await response.json()) as {
         segments?: TranscriptSegment[];
+        tokens_used?: number;
+        total_tokens_used?: number;
+        clips_sent?: number;
       };
+      this.statsReporter.onUploadComplete(
+        payload.tokens_used ?? 0,
+        payload.total_tokens_used,
+        payload.clips_sent,
+      );
       if (payload.segments && payload.segments.length > 0) {
         sendToBackground({
           type: 'TRANSCRIPT_SEGMENTS_RECEIVED',
@@ -179,6 +211,8 @@ class IndependentTrackRecorder {
         code: 'BACKEND_UNREACHABLE',
         message: 'Backend server unreachable at localhost:8000. Check that FastAPI is running.',
       });
+    } finally {
+      this.statsReporter.onUploadEnd();
     }
   }
 
@@ -235,7 +269,57 @@ class DualStreamAudioController {
   private audioContext: AudioContext | null = null;
   private remoteRecorder: IndependentTrackRecorder | null = null;
   private localRecorder: IndependentTrackRecorder | null = null;
+  private localStream: MediaStream | null = null;
   private isCapturing = false;
+  private currentSessionId = '';
+  private clipsSent = 0;
+  private inFlightClips = 0;
+  private totalTokensUsed = 0;
+
+  private emitStats(): void {
+    if (!this.currentSessionId) return;
+    sendToBackground({
+      type: 'TRANSCRIPTION_STATS_UPDATED',
+      sessionId: this.currentSessionId,
+      clipsSent: this.clipsSent,
+      inFlightClips: this.inFlightClips,
+      totalTokensUsed: this.totalTokensUsed,
+    });
+  }
+
+  private createStatsReporter(): UploadStatsReporter {
+    return {
+      onUploadStart: () => {
+        this.clipsSent += 1;
+        this.inFlightClips += 1;
+        this.emitStats();
+      },
+      onUploadComplete: (tokensUsed, serverTotalTokens, serverClipsSent) => {
+        if (typeof serverTotalTokens === 'number' && serverTotalTokens >= this.totalTokensUsed) {
+          this.totalTokensUsed = serverTotalTokens;
+        } else {
+          this.totalTokensUsed += Math.max(0, tokensUsed);
+        }
+        if (typeof serverClipsSent === 'number' && serverClipsSent > this.clipsSent) {
+          this.clipsSent = serverClipsSent;
+        }
+        this.emitStats();
+      },
+      onUploadEnd: () => {
+        this.inFlightClips = Math.max(0, this.inFlightClips - 1);
+        this.emitStats();
+      },
+    };
+  }
+
+  public setLocalMicMuted(muted: boolean): void {
+    if (this.localStream) {
+      for (const track of this.localStream.getAudioTracks()) {
+        track.enabled = !muted;
+      }
+    }
+    this.localRecorder?.setMuted(muted);
+  }
 
   public async startCapture(params: {
     streamId: string;
@@ -243,10 +327,17 @@ class DualStreamAudioController {
     sessionId: string;
     apiBaseUrl: string;
     startedAtMs: number;
+    localUserMuted?: boolean;
   }): Promise<void> {
     if (this.isCapturing) {
       await this.teardownStreamsOnly();
     }
+
+    this.currentSessionId = params.sessionId;
+    this.clipsSent = 0;
+    this.inFlightClips = 0;
+    this.totalTokensUsed = 0;
+    const statsReporter = this.createStatsReporter();
 
     // 1. Capture Remote Google Meet Tab Audio via tabCapture or desktopCapture fallback
     let remoteStream: MediaStream;
@@ -311,6 +402,7 @@ class DualStreamAudioController {
       sessionId: params.sessionId,
       apiBaseUrl: params.apiBaseUrl,
       startedAtMs: params.startedAtMs,
+      statsReporter,
     });
     this.remoteRecorder.start();
 
@@ -327,12 +419,20 @@ class DualStreamAudioController {
         video: false,
       });
 
+      const initiallyMuted = Boolean(params.localUserMuted);
+      for (const track of localStream.getAudioTracks()) {
+        track.enabled = !initiallyMuted;
+      }
+      this.localStream = localStream;
+
       this.localRecorder = new IndependentTrackRecorder({
         track: 'local',
         stream: localStream,
         sessionId: params.sessionId,
         apiBaseUrl: params.apiBaseUrl,
         startedAtMs: params.startedAtMs,
+        initialMuted: initiallyMuted,
+        statsReporter,
       });
       this.localRecorder.start();
       micEnabled = true;
@@ -370,6 +470,7 @@ class DualStreamAudioController {
 
     this.remoteRecorder = null;
     this.localRecorder = null;
+    this.localStream = null;
 
     if (this.audioContext) {
       try {
@@ -432,6 +533,7 @@ class DualStreamAudioController {
     ]);
     this.remoteRecorder = null;
     this.localRecorder = null;
+    this.localStream = null;
     if (this.audioContext) {
       try {
         await this.audioContext.close();
@@ -459,6 +561,7 @@ chrome.runtime.onMessage.addListener(
               sessionId: message.sessionId,
               apiBaseUrl: message.apiBaseUrl,
               startedAtMs: message.startedAtMs,
+              localUserMuted: message.localUserMuted,
             });
             sendResponse({ ok: true });
           } catch (error) {
@@ -474,6 +577,12 @@ chrome.runtime.onMessage.addListener(
           }
         })();
         return true;
+      }
+
+      case 'OFFSCREEN_SET_LOCAL_MIC_MUTED': {
+        controller.setLocalMicMuted(message.muted);
+        sendResponse({ ok: true });
+        return;
       }
 
       case 'OFFSCREEN_STOP_CAPTURE': {

@@ -95,6 +95,9 @@ export interface RecordingStatusSnapshot {
   localUserName: string | null;
   localUserMuted?: boolean;
   isOnMeetTab?: boolean;
+  clipsSent?: number;
+  inFlightClips?: number;
+  totalTokensUsed?: number;
 }
 
 /* =========================================================================
@@ -127,12 +130,17 @@ export type BackgroundToOffscreenMessage =
       apiBaseUrl: string;
       localSpeakerName: string;
       startedAtMs: number;
+      localUserMuted?: boolean;
     }
   | {
       type: 'OFFSCREEN_STOP_CAPTURE';
       sessionId: string;
       apiBaseUrl: string;
       outputLanguage: InsightLanguage;
+    }
+  | {
+      type: 'OFFSCREEN_SET_LOCAL_MIC_MUTED';
+      muted: boolean;
     };
 
 export type BackgroundToContentMessage =
@@ -179,6 +187,13 @@ export type OffscreenToBackgroundMessage =
       track: TrackType;
     }
   | {
+      type: 'TRANSCRIPTION_STATS_UPDATED';
+      sessionId: string;
+      clipsSent: number;
+      inFlightClips: number;
+      totalTokensUsed: number;
+    }
+  | {
       type: 'FINALIZATION_COMPLETE';
       sessionId: string;
       report: FinalMeetingReport;
@@ -216,6 +231,13 @@ export type BackgroundToSidePanelMessage =
       sessionId: string;
       segments: TranscriptSegment[];
       track: TrackType;
+    }
+  | {
+      type: 'TRANSCRIPTION_STATS_UPDATED';
+      sessionId: string;
+      clipsSent: number;
+      inFlightClips: number;
+      totalTokensUsed: number;
     }
   | {
       type: 'ACTIVE_SPEAKERS_LIVE';

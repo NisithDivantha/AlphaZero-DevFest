@@ -33,6 +33,9 @@ interface StoredSessionState {
   isOverlap: boolean;
   localUserName: string | null;
   localUserMuted: boolean;
+  clipsSent: number;
+  inFlightClips: number;
+  totalTokensUsed: number;
 }
 
 const DEFAULT_SESSION_STATE: StoredSessionState = {
@@ -47,6 +50,9 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   isOverlap: false,
   localUserName: null,
   localUserMuted: false,
+  clipsSent: 0,
+  inFlightClips: 0,
+  totalTokensUsed: 0,
 };
 
 function mergeSpeakerNames(...lists: Array<Array<string | null | undefined> | undefined>): string[] {
@@ -329,6 +335,9 @@ async function handleStartRecording(
       activeSpeakers: [],
       detectedSpeakers: [],
       isOverlap: false,
+      clipsSent: 0,
+      inFlightClips: 0,
+      totalTokensUsed: 0,
     });
 
     await sendToMeetTab(activeTab.id, {
@@ -345,6 +354,7 @@ async function handleStartRecording(
       apiBaseUrl,
       localSpeakerName,
       startedAtMs,
+      localUserMuted: current.localUserMuted,
     };
     await chrome.runtime.sendMessage(offscreenMsg);
 
@@ -532,6 +542,9 @@ chrome.runtime.onMessage.addListener(
             localUserName: current.localUserName,
             localUserMuted: current.localUserMuted,
             isOnMeetTab,
+            clipsSent: current.clipsSent,
+            inFlightClips: current.inFlightClips,
+            totalTokensUsed: current.totalTokensUsed,
           };
           sendResponse(snapshot);
         })();
@@ -597,6 +610,21 @@ chrome.runtime.onMessage.addListener(
               ? { localUserMuted: message.localUserMuted }
               : {}),
           });
+
+          // Sync Google Meet mute state to the offscreen local microphone recorder
+          if (
+            current.state === 'recording' &&
+            message.localUserMuted !== undefined &&
+            message.localUserMuted !== current.localUserMuted &&
+            (await hasOffscreenDocument())
+          ) {
+            const muteMsg: BackgroundToOffscreenMessage = {
+              type: 'OFFSCREEN_SET_LOCAL_MIC_MUTED',
+              muted: message.localUserMuted,
+            };
+            void chrome.runtime.sendMessage(muteMsg).catch(() => {});
+          }
+
           broadcastToSidePanel({ type: 'MEET_TAB_STATUS', isOnMeetTab: true });
           broadcastToSidePanel({
             type: 'ACTIVE_SPEAKERS_LIVE',
@@ -637,6 +665,24 @@ chrome.runtime.onMessage.addListener(
           segments: message.segments,
           track: message.track,
         });
+        return;
+      }
+
+      case 'TRANSCRIPTION_STATS_UPDATED': {
+        void (async () => {
+          await setSessionState({
+            clipsSent: message.clipsSent,
+            inFlightClips: message.inFlightClips,
+            totalTokensUsed: message.totalTokensUsed,
+          });
+          broadcastToSidePanel({
+            type: 'TRANSCRIPTION_STATS_UPDATED',
+            sessionId: message.sessionId,
+            clipsSent: message.clipsSent,
+            inFlightClips: message.inFlightClips,
+            totalTokensUsed: message.totalTokensUsed,
+          });
+        })();
         return;
       }
 
