@@ -5,6 +5,8 @@
   "description": "Bilingual Google Meet AI Facilitator supporting English, Sinhala, and Sinhala-English code-switching with live transcription, overlap detection, and facilitator insights.",
   "permissions": [
     "tabCapture",
+    "desktopCapture",
+    "tabs",
     "activeTab",
     "sidePanel",
     "offscreen",

@@ -119,6 +119,7 @@ export type BackgroundToOffscreenMessage =
   | {
       type: 'OFFSCREEN_START_CAPTURE';
       streamId: string;
+      mediaSource: 'tab' | 'desktop';
       sessionId: string;
       apiBaseUrl: string;
       localSpeakerName: string;

@@ -239,6 +239,7 @@ class DualStreamAudioController {
 
   public async startCapture(params: {
     streamId: string;
+    mediaSource: 'tab' | 'desktop';
     sessionId: string;
     apiBaseUrl: string;
     startedAtMs: number;
@@ -247,27 +248,61 @@ class DualStreamAudioController {
       await this.teardownStreamsOnly();
     }
 
-    // 1. Capture Remote Google Meet Tab Audio via chromeMediaSourceId
-    const remoteConstraints = {
-      audio: {
-        mandatory: {
-          chromeMediaSource: 'tab',
-          chromeMediaSourceId: params.streamId,
+    // 1. Capture Remote Google Meet Tab Audio via tabCapture or desktopCapture fallback
+    let remoteStream: MediaStream;
+    if (params.mediaSource === 'tab') {
+      const tabConstraints = {
+        audio: {
+          mandatory: {
+            chromeMediaSource: 'tab',
+            chromeMediaSourceId: params.streamId,
+          },
         },
-      },
-      video: false,
-    } as unknown as MediaStreamConstraints;
+        video: false,
+      } as unknown as MediaStreamConstraints;
 
-    const remoteStream = await navigator.mediaDevices.getUserMedia(remoteConstraints);
+      remoteStream = await navigator.mediaDevices.getUserMedia(tabConstraints);
 
-    // 2. CRITICAL: Route captured Meet tab audio to audioContext.destination so the user keeps hearing the call!
-    const audioContext = new AudioContext();
-    const tabSource = audioContext.createMediaStreamSource(remoteStream);
-    tabSource.connect(audioContext.destination);
-    if (audioContext.state === 'suspended') {
-      await audioContext.resume();
+      // CRITICAL: Route tabCapture stream to audioContext.destination so the user keeps hearing the call!
+      const audioContext = new AudioContext();
+      const tabSource = audioContext.createMediaStreamSource(remoteStream);
+      tabSource.connect(audioContext.destination);
+      if (audioContext.state === 'suspended') {
+        await audioContext.resume();
+      }
+      this.audioContext = audioContext;
+    } else {
+      const desktopConstraints = {
+        audio: {
+          mandatory: {
+            chromeMediaSource: 'desktop',
+            chromeMediaSourceId: params.streamId,
+          },
+        },
+        video: {
+          mandatory: {
+            chromeMediaSource: 'desktop',
+            chromeMediaSourceId: params.streamId,
+            maxWidth: 1,
+            maxHeight: 1,
+            maxFrameRate: 1,
+          },
+        },
+      } as unknown as MediaStreamConstraints;
+
+      const rawStream = await navigator.mediaDevices.getUserMedia(desktopConstraints);
+      for (const videoTrack of rawStream.getVideoTracks()) {
+        videoTrack.stop();
+        rawStream.removeTrack(videoTrack);
+      }
+      const audioTracks = rawStream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        throw new Error(
+          'No tab audio track captured. Please select your Google Meet tab with "Also share tab audio" enabled.',
+        );
+      }
+      remoteStream = new MediaStream(audioTracks);
     }
-    this.audioContext = audioContext;
 
     // 3. Start independent remote MediaRecorder loop
     this.remoteRecorder = new IndependentTrackRecorder({
@@ -420,6 +455,7 @@ chrome.runtime.onMessage.addListener(
           try {
             await controller.startCapture({
               streamId: message.streamId,
+              mediaSource: message.mediaSource,
               sessionId: message.sessionId,
               apiBaseUrl: message.apiBaseUrl,
               startedAtMs: message.startedAtMs,

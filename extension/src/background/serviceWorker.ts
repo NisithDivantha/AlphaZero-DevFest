@@ -45,11 +45,18 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   localUserName: null,
 };
 
-// Configure side panel to open directly when the extension icon is clicked.
-void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+// Use explicit action.onClicked so clicking the extension icon both opens the Side Panel
+// AND grants activeTab invocation rights for chrome.tabCapture on the current Meet tab.
+void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
 
 chrome.runtime.onInstalled.addListener(() => {
-  void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+});
+
+chrome.action.onClicked.addListener((tab) => {
+  if (tab.windowId !== undefined) {
+    void chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  }
 });
 
 async function getSessionState(): Promise<StoredSessionState> {
@@ -138,6 +145,52 @@ function getTabMediaStreamId(targetTabId: number): Promise<string> {
   });
 }
 
+function getDesktopTabStreamId(targetTab: chrome.tabs.Tab): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    chrome.desktopCapture.chooseDesktopMedia(['tab', 'audio'], targetTab, (streamId, options) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      if (!streamId) {
+        reject(new Error('Tab audio selection was cancelled.'));
+        return;
+      }
+      if (options && options.canRequestAudioTrack === false) {
+        reject(
+          new Error(
+            'Audio sharing was not enabled. Select your Google Meet tab and keep "Also share tab audio" checked.',
+          ),
+        );
+        return;
+      }
+      resolve(streamId);
+    });
+  });
+}
+
+async function acquireMeetStreamId(
+  activeTab: chrome.tabs.Tab & { id: number },
+): Promise<{ streamId: string; mediaSource: 'tab' | 'desktop' }> {
+  try {
+    const streamId = await getTabMediaStreamId(activeTab.id);
+    return { streamId, mediaSource: 'tab' };
+  } catch (tabCaptureErr) {
+    const msg = tabCaptureErr instanceof Error ? tabCaptureErr.message : String(tabCaptureErr);
+    // If activeTab was not freshly invoked on this Meet URL (e.g. Side Panel was already open
+    // or user navigated from lobby into the meeting room), fall back seamlessly to tab picker.
+    if (
+      msg.includes('has not been invoked') ||
+      msg.includes('activeTab') ||
+      msg.includes('permission')
+    ) {
+      const streamId = await getDesktopTabStreamId(activeTab);
+      return { streamId, mediaSource: 'desktop' };
+    }
+    throw tabCaptureErr;
+  }
+}
+
 async function handleStartRecording(
   sessionId: string,
   apiBaseUrl: string,
@@ -179,7 +232,9 @@ async function handleStartRecording(
       };
     }
 
-    const streamId = await getTabMediaStreamId(activeTab.id);
+    const { streamId, mediaSource } = await acquireMeetStreamId(
+      activeTab as chrome.tabs.Tab & { id: number },
+    );
 
     await ensureOffscreenDocument();
 
@@ -204,6 +259,7 @@ async function handleStartRecording(
     const offscreenMsg: BackgroundToOffscreenMessage = {
       type: 'OFFSCREEN_START_CAPTURE',
       streamId,
+      mediaSource,
       sessionId,
       apiBaseUrl,
       localSpeakerName,
