@@ -382,9 +382,11 @@ async function forwardSpeakerEventsBatch(
     is_overlap: boolean;
   }>,
   localUserName?: string,
+  participants?: string[],
 ): Promise<void> {
   const current = await getSessionState();
-  if (!current.apiBaseUrl || !sessionId || intervals.length === 0) return;
+  const hasMetadata = Boolean(localUserName || (participants && participants.length > 0));
+  if (!current.apiBaseUrl || !sessionId || (intervals.length === 0 && !hasMetadata)) return;
 
   try {
     await fetch(`${current.apiBaseUrl}/api/sessions/${sessionId}/speaker-events`, {
@@ -393,6 +395,7 @@ async function forwardSpeakerEventsBatch(
       body: JSON.stringify({
         intervals,
         local_speaker_name: localUserName ?? current.localUserName,
+        participants: participants ?? [],
       }),
     });
   } catch {
@@ -457,6 +460,7 @@ chrome.runtime.onMessage.addListener(
             message.sessionId,
             message.intervals,
             message.localUserName,
+            message.participants,
           );
         })();
         return;
@@ -474,8 +478,14 @@ chrome.runtime.onMessage.addListener(
             speakers: message.speakers,
             isOverlap: message.isOverlap,
             localUserName: message.localUserName,
+            participants: message.participants,
           });
         })();
+        return;
+      }
+
+      case 'MIC_PERMISSION_GRANTED': {
+        broadcastToSidePanel({ type: 'MIC_PERMISSION_GRANTED' });
         return;
       }
 

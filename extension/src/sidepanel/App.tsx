@@ -91,6 +91,7 @@ export default function App(): ReactElement {
   const [finalReport, setFinalReport] = useState<FinalMeetingReport | null>(null);
   const [isRefreshingPulse, setIsRefreshingPulse] = useState(false);
   const [isUploadingDemo, setIsUploadingDemo] = useState(false);
+  const [micPermission, setMicPermission] = useState<'granted' | 'prompt' | 'denied'>('prompt');
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isAsking, setIsAsking] = useState(false);
@@ -171,6 +172,51 @@ export default function App(): ReactElement {
     })();
   }, []);
 
+  // Check persistent microphone permission state for this extension origin
+  const refreshMicPermissionState = useCallback(async (): Promise<'granted' | 'prompt' | 'denied'> => {
+    try {
+      const status = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      const mapped =
+        status.state === 'granted' || status.state === 'denied' ? status.state : 'prompt';
+      setMicPermission(mapped);
+      return mapped;
+    } catch {
+      return 'prompt';
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMicPermissionState();
+  }, [refreshMicPermissionState]);
+
+  const openMicPermissionTab = useCallback(() => {
+    const url = chrome.runtime.getURL('src/permissions/micPermission.html');
+    void chrome.tabs.create({ url });
+    showSnackbar('Click "Allow" in the opened tab to enable your local microphone.');
+  }, [showSnackbar]);
+
+  const ensureMicPermissionBeforeRecording = useCallback(async (): Promise<boolean> => {
+    const state = await refreshMicPermissionState();
+    if (state === 'granted') {
+      return true;
+    }
+
+    // First attempt direct Side Panel prompt (works on some Chrome builds)
+    try {
+      const probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      for (const track of probeStream.getTracks()) {
+        track.stop();
+      }
+      setMicPermission('granted');
+      return true;
+    } catch {
+      // Chrome suppresses getUserMedia prompts inside offscreen & some side panels;
+      // open our one-time extension permission tab so Chrome shows the native Allow dialog.
+      openMicPermissionTab();
+      return false;
+    }
+  }, [openMicPermissionTab, refreshMicPermissionState]);
+
   // Listen for relayed messages from service worker
   useEffect(() => {
     const listener = (message: BackgroundToSidePanelMessage) => {
@@ -218,6 +264,11 @@ export default function App(): ReactElement {
 
         case 'EXTENSION_WARNING':
           showSnackbar(message.message);
+          break;
+
+        case 'MIC_PERMISSION_GRANTED':
+          setMicPermission('granted');
+          showSnackbar('Microphone enabled! Your voice will be captured on its own local track.');
           break;
 
         case 'EXTENSION_ERROR':
@@ -372,6 +423,11 @@ export default function App(): ReactElement {
     }
 
     if (recordingState !== 'idle') return;
+
+    const micReady = await ensureMicPermissionBeforeRecording();
+    if (!micReady) {
+      return;
+    }
 
     const healthy = await checkBackendHealth(DEFAULT_API_BASE_URL);
     setBackendOnline(healthy);
@@ -646,6 +702,19 @@ export default function App(): ReactElement {
             onChange={(e) => void handleDemoFileSelected(e)}
           />
         </div>
+
+        {micPermission !== 'granted' && (
+          <div className="mic-permission-banner" role="status">
+            <span>Enable mic once to capture your voice separately from Meet audio.</span>
+            <button
+              type="button"
+              className="m3-btn m3-btn--outlined m3-btn--compact"
+              onClick={openMicPermissionTab}
+            >
+              Enable Mic
+            </button>
+          </div>
+        )}
 
         <SetupDrawer
           title={meetingTitle}

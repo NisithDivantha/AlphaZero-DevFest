@@ -40,6 +40,7 @@ class FakeGeminiService:
         keywords: list[str],
         speaker_intervals: list[SpeakerInterval],
         local_speaker_name: str = "You",
+        participants: list[str] | None = None,
     ) -> list[TranscriptSegment]:
         self.last_intervals = list(speaker_intervals)
         if track == "remote":

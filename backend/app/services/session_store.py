@@ -35,6 +35,7 @@ class MeetingSession:
     created_at: str
     agenda: list[AgendaItem] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
+    participants: list[str] = field(default_factory=list)
     transcript: list[TranscriptSegment] = field(default_factory=list)
     speaker_intervals: list[SpeakerInterval] = field(default_factory=list)
     audio_chunks: list[StoredAudioChunk] = field(default_factory=list)
@@ -129,14 +130,19 @@ class SessionStore:
         session_id: str,
         intervals: list[SpeakerInterval],
         local_speaker_name: str | None = None,
+        participants: list[str] | None = None,
     ) -> MeetingSession | None:
-        """Append batched DOM speaker intervals sorted chronologically."""
+        """Append batched DOM speaker intervals sorted chronologically and track roster."""
         session = self._sessions.get(session_id)
         if session is None:
             return None
 
         if local_speaker_name and local_speaker_name.strip():
             session.local_speaker_name = local_speaker_name.strip()
+
+        if participants:
+            cleaned = [p.strip() for p in participants if p.strip()]
+            session.participants = list(dict.fromkeys([*session.participants, *cleaned]))
 
         if intervals:
             session.speaker_intervals.extend(intervals)

@@ -148,12 +148,14 @@ export type ContentToBackgroundMessage =
       sessionId: string;
       intervals: SpeakerInterval[];
       localUserName?: string;
+      participants?: string[];
     }
   | {
       type: 'ACTIVE_SPEAKERS_LIVE';
       speakers: string[];
       isOverlap: boolean;
       localUserName?: string;
+      participants?: string[];
     };
 
 export type OffscreenToBackgroundMessage =
@@ -184,6 +186,9 @@ export type OffscreenToBackgroundMessage =
       type: 'EXTENSION_WARNING';
       code: string;
       message: string;
+    }
+  | {
+      type: 'MIC_PERMISSION_GRANTED';
     };
 
 export type BackgroundToSidePanelMessage =
@@ -206,6 +211,7 @@ export type BackgroundToSidePanelMessage =
       speakers: string[];
       isOverlap: boolean;
       localUserName?: string;
+      participants?: string[];
     }
   | {
       type: 'FINALIZATION_COMPLETE';
@@ -222,6 +228,9 @@ export type BackgroundToSidePanelMessage =
       type: 'EXTENSION_WARNING';
       code: string;
       message: string;
+    }
+  | {
+      type: 'MIC_PERMISSION_GRANTED';
     };
 
 export type ExtensionMessage =

@@ -122,10 +122,11 @@ class SessionResponse(BaseModel):
 
 
 class SpeakerEventsRequest(BaseModel):
-    """Batched DOM speaker intervals forwarded from the Meet content script."""
+    """Batched DOM speaker intervals and participant roster from the Meet content script."""
 
     intervals: list[SpeakerInterval] = Field(default_factory=list)
     local_speaker_name: str | None = None
+    participants: list[str] = Field(default_factory=list)
 
 
 class SpeakerEventsResponse(BaseModel):

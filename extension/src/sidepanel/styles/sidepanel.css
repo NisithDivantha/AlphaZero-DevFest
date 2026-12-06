@@ -219,6 +219,18 @@
   gap: 8px;
 }
 
+.mic-permission-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background-color: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
 .m3-btn {
   display: inline-flex;
   align-items: center;

@@ -297,13 +297,21 @@ class GeminiService:
         keywords: list[str],
         speaker_intervals: list[SpeakerInterval],
         local_speaker_name: str = "You",
+        participants: list[str] | None = None,
     ) -> list[TranscriptSegment]:
         """Transcribe a 15-second local or remote audio chunk with DOM speaker alignment."""
         if not audio_bytes:
             return []
 
         client = self._get_client()
-        keywords_text = ", ".join(keywords) if keywords else "(none)"
+        remote_participants = [
+            p
+            for p in (participants or [])
+            if p.strip() and p.strip().lower() != local_speaker_name.strip().lower()
+        ]
+        all_keywords = list(dict.fromkeys([*keywords, *remote_participants]))
+        keywords_text = ", ".join(all_keywords) if all_keywords else "(none)"
+        participants_text = ", ".join(remote_participants) if remote_participants else "(unknown)"
         context_text = _format_transcript_for_prompt(recent_context[-2:])
         intervals_text = _format_intervals_for_prompt(speaker_intervals)
 
@@ -313,7 +321,9 @@ class GeminiService:
             if track == "local"
             else (
                 "This audio is the REMOTE Google Meet tab track (other participants). "
-                "Match each speaker to the DOM Speaker Timeline below."
+                f"Known remote participants in this call: {participants_text}. "
+                "Match each speaker to the DOM Speaker Timeline below, or to a known remote "
+                "participant if only one other participant is speaking."
             )
         )
 
@@ -382,13 +392,32 @@ class GeminiService:
                 speaker = local_speaker_name
             else:
                 speaker = raw_seg.speaker.strip()
-                if (
-                    not speaker
-                    or speaker.lower() in {"speaker", "unknown", "remote", "participant"}
-                ) and matched_iv and matched_iv.speakers:
-                    speaker = matched_iv.speakers[0]
-                if not speaker:
-                    speaker = "Participant"
+                is_generic = not speaker or speaker.lower() in {
+                    "speaker",
+                    "unknown",
+                    "remote",
+                    "participant",
+                    "speaker 1",
+                    "speaker 2",
+                }
+                if is_generic:
+                    remote_iv_speakers = (
+                        [
+                            s
+                            for s in matched_iv.speakers
+                            if s.lower() != local_speaker_name.strip().lower()
+                        ]
+                        if matched_iv
+                        else []
+                    )
+                    if remote_iv_speakers:
+                        speaker = remote_iv_speakers[0]
+                    elif matched_iv and matched_iv.speakers:
+                        speaker = matched_iv.speakers[0]
+                    elif len(remote_participants) == 1:
+                        speaker = remote_participants[0]
+                    else:
+                        speaker = "Participant"
 
             is_overlap = raw_seg.is_overlap or bool(matched_iv and matched_iv.is_overlap)
             overlap_speakers = list(dict.fromkeys(raw_seg.overlap_speakers))

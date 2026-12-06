@@ -12,6 +12,9 @@ export default defineConfig({
         offscreen: decodeURIComponent(
           new URL('./src/offscreen/offscreen.html', import.meta.url).pathname,
         ),
+        micPermission: decodeURIComponent(
+          new URL('./src/permissions/micPermission.html', import.meta.url).pathname,
+        ),
       },
     },
   },

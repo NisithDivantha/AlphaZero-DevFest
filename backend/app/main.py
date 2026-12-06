@@ -138,6 +138,7 @@ async def ingest_speaker_events(
         session_id,
         payload.intervals,
         local_speaker_name=payload.local_speaker_name,
+        participants=payload.participants,
     )
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
@@ -198,6 +199,7 @@ async def transcribe_chunk(
             keywords=session.keywords,
             speaker_intervals=matching_intervals,
             local_speaker_name=session.local_speaker_name,
+            participants=session.participants,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
