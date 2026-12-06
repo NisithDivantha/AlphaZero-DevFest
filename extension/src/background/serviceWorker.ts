@@ -29,6 +29,7 @@ interface StoredSessionState {
   startedAtMs: number | null;
   micEnabled: boolean;
   activeSpeakers: string[];
+  detectedSpeakers: string[];
   isOverlap: boolean;
   localUserName: string | null;
 }
@@ -41,9 +42,27 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   startedAtMs: null,
   micEnabled: false,
   activeSpeakers: [],
+  detectedSpeakers: [],
   isOverlap: false,
   localUserName: null,
 };
+
+function mergeSpeakerNames(...lists: Array<Array<string | null | undefined> | undefined>): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (const raw of list) {
+      const name = raw?.trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(name);
+    }
+  }
+  return merged;
+}
 
 // Use explicit action.onClicked so clicking the extension icon both opens the Side Panel
 // AND grants activeTab invocation rights for chrome.tabCapture on the current Meet tab.
@@ -108,6 +127,65 @@ async function closeOffscreenDocumentIfOpen(): Promise<void> {
     }
   }
 }
+
+function isMeetUrl(url?: string): boolean {
+  return Boolean(url?.startsWith('https://meet.google.com/'));
+}
+
+async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean> {
+  let activeTab = tab;
+  if (!activeTab) {
+    try {
+      const [queried] = await chrome.tabs.query({ active: true, currentWindow: true });
+      activeTab = queried;
+      if (!activeTab) {
+        const [lastFocused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        activeTab = lastFocused;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  const onMeet = isMeetUrl(activeTab?.url);
+  const current = await getSessionState();
+
+  broadcastToSidePanel({ type: 'MEET_TAB_STATUS', isOnMeetTab: onMeet });
+
+  if (current.state === 'idle') {
+    if (onMeet && activeTab?.id !== undefined) {
+      await sendToMeetTab(activeTab.id, { type: 'CONTENT_REQUEST_SPEAKER_SNAPSHOT' });
+    } else {
+      await setSessionState({ activeSpeakers: [], detectedSpeakers: [], isOverlap: false });
+      broadcastToSidePanel({
+        type: 'ACTIVE_SPEAKERS_LIVE',
+        speakers: [],
+        isOverlap: false,
+        participants: [],
+      });
+    }
+  }
+
+  return onMeet;
+}
+
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  void (async () => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      await syncActiveTabMeetPreview(tab);
+    } catch {
+      // Ignore closed/inaccessible tabs
+    }
+  })();
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (!tab.active) return;
+  if (changeInfo.status === 'complete' || changeInfo.url !== undefined) {
+    void syncActiveTabMeetPreview(tab);
+  }
+});
 
 async function sendToMeetTab(tabId: number, message: BackgroundToContentMessage): Promise<void> {
   try {
@@ -247,6 +325,7 @@ async function handleStartRecording(
       startedAtMs,
       micEnabled: true,
       activeSpeakers: [],
+      detectedSpeakers: [],
       isOverlap: false,
     });
 
@@ -288,6 +367,7 @@ async function handleStartRecording(
       startedAtMs: null,
       micEnabled: false,
       activeSpeakers: [],
+      detectedSpeakers: [],
       isOverlap: false,
     });
     await updateActionBadge('idle');
@@ -371,6 +451,7 @@ async function resetToIdle(): Promise<void> {
     startedAtMs: null,
     micEnabled: false,
   });
+  await syncActiveTabMeetPreview();
 }
 
 async function forwardSpeakerEventsBatch(
@@ -436,6 +517,7 @@ chrome.runtime.onMessage.addListener(
 
       case 'GET_RECORDING_STATUS': {
         void (async () => {
+          const isOnMeetTab = await syncActiveTabMeetPreview();
           const current = await getSessionState();
           const snapshot: RecordingStatusSnapshot = {
             state: current.state,
@@ -443,8 +525,10 @@ chrome.runtime.onMessage.addListener(
             startedAtMs: current.startedAtMs,
             micEnabled: current.micEnabled,
             activeSpeakers: current.activeSpeakers,
+            detectedSpeakers: current.detectedSpeakers,
             isOverlap: current.isOverlap,
             localUserName: current.localUserName,
+            isOnMeetTab,
           };
           sendResponse(snapshot);
         })();
@@ -453,9 +537,16 @@ chrome.runtime.onMessage.addListener(
 
       case 'SPEAKER_EVENTS_BATCH': {
         void (async () => {
-          if (message.localUserName) {
-            await setSessionState({ localUserName: message.localUserName });
-          }
+          const current = await getSessionState();
+          const detectedSpeakers = mergeSpeakerNames(
+            current.detectedSpeakers,
+            message.participants,
+            message.localUserName ? [message.localUserName] : [],
+          );
+          await setSessionState({
+            detectedSpeakers,
+            ...(message.localUserName ? { localUserName: message.localUserName } : {}),
+          });
           await forwardSpeakerEventsBatch(
             message.sessionId,
             message.intervals,
@@ -468,17 +559,45 @@ chrome.runtime.onMessage.addListener(
 
       case 'ACTIVE_SPEAKERS_LIVE': {
         void (async () => {
+          const current = await getSessionState();
+          const senderTab = _sender.tab;
+
+          // While recording, only track the recorded Meet tab; while idle, only track active Meet tab
+          if (current.state === 'recording') {
+            if (current.targetTabId !== null && senderTab?.id !== undefined && senderTab.id !== current.targetTabId) {
+              return;
+            }
+          } else if (senderTab && !senderTab.active) {
+            return;
+          }
+
+          const detectedSpeakers =
+            current.state === 'recording'
+              ? mergeSpeakerNames(
+                  current.detectedSpeakers,
+                  message.participants,
+                  message.speakers,
+                  message.localUserName ? [message.localUserName] : [],
+                )
+              : mergeSpeakerNames(
+                  message.participants,
+                  message.speakers,
+                  message.localUserName ? [message.localUserName] : [],
+                );
+
           await setSessionState({
             activeSpeakers: message.speakers,
+            detectedSpeakers,
             isOverlap: message.isOverlap,
             ...(message.localUserName ? { localUserName: message.localUserName } : {}),
           });
+          broadcastToSidePanel({ type: 'MEET_TAB_STATUS', isOnMeetTab: true });
           broadcastToSidePanel({
             type: 'ACTIVE_SPEAKERS_LIVE',
             speakers: message.speakers,
             isOverlap: message.isOverlap,
             localUserName: message.localUserName,
-            participants: message.participants,
+            participants: detectedSpeakers,
           });
         })();
         return;

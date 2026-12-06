@@ -90,8 +90,10 @@ export interface RecordingStatusSnapshot {
   startedAtMs: number | null;
   micEnabled: boolean;
   activeSpeakers: string[];
+  detectedSpeakers: string[];
   isOverlap: boolean;
   localUserName: string | null;
+  isOnMeetTab?: boolean;
 }
 
 /* =========================================================================
@@ -140,6 +142,9 @@ export type BackgroundToContentMessage =
     }
   | {
       type: 'CONTENT_STOP_OBSERVING';
+    }
+  | {
+      type: 'CONTENT_REQUEST_SPEAKER_SNAPSHOT';
     };
 
 export type ContentToBackgroundMessage =
@@ -189,6 +194,10 @@ export type OffscreenToBackgroundMessage =
     }
   | {
       type: 'MIC_PERMISSION_GRANTED';
+    }
+  | {
+      type: 'MEET_TAB_STATUS';
+      isOnMeetTab: boolean;
     };
 
 export type BackgroundToSidePanelMessage =
@@ -231,6 +240,10 @@ export type BackgroundToSidePanelMessage =
     }
   | {
       type: 'MIC_PERMISSION_GRANTED';
+    }
+  | {
+      type: 'MEET_TAB_STATUS';
+      isOnMeetTab: boolean;
     };
 
 export type ExtensionMessage =

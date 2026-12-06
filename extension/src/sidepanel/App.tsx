@@ -38,7 +38,6 @@ import {
   TranscriptIcon,
   UploadAudioIcon,
 } from './components/Icons';
-import { SetupDrawer } from './components/SetupDrawer';
 import { Snackbar, type SnackbarNotice } from './components/Snackbar';
 import { TopAppBar } from './components/TopAppBar';
 import { TranscriptTab } from './components/TranscriptTab';
@@ -66,6 +65,23 @@ function mergeTranscriptSegments(
   );
 }
 
+function mergeUniqueSpeakers(...lists: Array<Array<string | null | undefined> | undefined>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (const raw of list) {
+      const name = raw?.trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(name);
+    }
+  }
+  return result;
+}
+
 export default function App(): ReactElement {
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [insightLanguage, setInsightLanguage] = useState<InsightLanguage>('Bilingual');
@@ -83,7 +99,12 @@ export default function App(): ReactElement {
   const [localSpeakerName, setLocalSpeakerName] = useState('You');
 
   const [activeSpeakers, setActiveSpeakers] = useState<string[]>([]);
+  const [detectedSpeakers, setDetectedSpeakers] = useState<string[]>([]);
   const [isLiveOverlap, setIsLiveOverlap] = useState(false);
+  const [isOnMeetTab, setIsOnMeetTab] = useState(false);
+
+  const recordingStateRef = useRef<RecordingState>(recordingState);
+  recordingStateRef.current = recordingState;
 
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [pulse, setPulse] = useState<FacilitatorPulse | null>(null);
@@ -164,7 +185,9 @@ export default function App(): ReactElement {
         if (status.sessionId) setSessionId(status.sessionId);
         if (status.startedAtMs) setStartedAtMs(status.startedAtMs);
         setActiveSpeakers(status.activeSpeakers ?? []);
+        setDetectedSpeakers(status.detectedSpeakers ?? []);
         setIsLiveOverlap(Boolean(status.isOverlap));
+        setIsOnMeetTab(Boolean(status.isOnMeetTab));
         if (status.localUserName) setLocalSpeakerName(status.localUserName);
       } catch {
         // Service worker may not be awake yet
@@ -290,12 +313,27 @@ export default function App(): ReactElement {
           setSegments((prev) => mergeTranscriptSegments(prev, message.segments));
           break;
 
-        case 'ACTIVE_SPEAKERS_LIVE':
+        case 'ACTIVE_SPEAKERS_LIVE': {
           setActiveSpeakers(message.speakers);
           setIsLiveOverlap(message.isOverlap);
+          const incoming = mergeUniqueSpeakers(
+            message.participants,
+            message.speakers,
+            message.localUserName ? [message.localUserName] : [],
+          );
+          if (recordingStateRef.current === 'recording') {
+            setDetectedSpeakers((prev) => mergeUniqueSpeakers(prev, incoming));
+          } else {
+            setDetectedSpeakers(incoming);
+          }
           if (message.localUserName) {
             setLocalSpeakerName(message.localUserName);
           }
+          break;
+        }
+
+        case 'MEET_TAB_STATUS':
+          setIsOnMeetTab(message.isOnMeetTab);
           break;
 
         case 'FINALIZATION_COMPLETE':
@@ -503,6 +541,7 @@ export default function App(): ReactElement {
       setSessionId(created.session_id);
       setAgendaItems(created.agenda);
       setSegments([]);
+      setDetectedSpeakers([]);
       setPulse(null);
       setFinalReport(null);
       setChatMessages([]);
@@ -563,6 +602,7 @@ export default function App(): ReactElement {
 
       setSessionId(created.session_id);
       setAgendaItems(created.agenda);
+      setDetectedSpeakers([]);
       setChatMessages([]);
 
       const report = await finalizeWithDemoAudio(
@@ -692,6 +732,17 @@ export default function App(): ReactElement {
 
   const hasExportableContent = Boolean(finalReport || pulse || segments.length > 0);
 
+  const allDetectedSpeakers = useMemo(() => {
+    const transcriptSpeakers: string[] = [];
+    for (const seg of segments) {
+      transcriptSpeakers.push(seg.speaker);
+      if (seg.overlap_speakers.length > 0) {
+        transcriptSpeakers.push(...seg.overlap_speakers);
+      }
+    }
+    return mergeUniqueSpeakers(detectedSpeakers, activeSpeakers, transcriptSpeakers);
+  }, [activeSpeakers, detectedSpeakers, segments]);
+
   return (
     <div className="app-shell">
       <TopAppBar
@@ -704,162 +755,156 @@ export default function App(): ReactElement {
         backendOnline={backendOnline}
       />
 
-      <section className="action-section" aria-label="Facilitator controls">
-        <div className="action-button-row">
+      <div className="m3-tabs-wrap">
+        <nav className="m3-tabs" role="tablist" aria-label="Facilitator views">
           <button
             type="button"
-            className={`m3-btn ${
-              recordingState === 'recording' ? 'm3-btn--danger' : 'm3-btn--filled'
-            }`}
-            onClick={() => void handleStartOrStop()}
-            disabled={isBusyTransition}
+            role="tab"
+            aria-selected={activeTab === 'transcript'}
+            className={`m3-tab${activeTab === 'transcript' ? ' m3-tab--active' : ''}`}
+            onClick={() => setActiveTab('transcript')}
           >
-            {recordingState === 'recording' ? (
-              <>
-                <StopCircleIcon size={18} />
-                <span>Stop &amp; Finalize</span>
-              </>
-            ) : (
-              <>
-                <MicIcon size={18} />
-                <span>
-                  {recordingState === 'finalizing'
-                    ? 'Finalizing…'
-                    : recordingState === 'starting'
-                      ? 'Starting…'
-                      : 'Start Facilitator'}
-                </span>
-              </>
+            <TranscriptIcon size={15} />
+            <span>Transcript</span>
+            {segments.length > 0 && <span className="tab-badge">{segments.length}</span>}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'facilitator'}
+            className={`m3-tab${activeTab === 'facilitator' ? ' m3-tab--active' : ''}`}
+            onClick={() => setActiveTab('facilitator')}
+          >
+            <ChecklistIcon size={15} />
+            <span>Facilitator</span>
+            {pulse && pulse.action_items.length > 0 && (
+              <span className="tab-badge">{pulse.action_items.length}</span>
             )}
           </button>
 
           <button
             type="button"
-            className="m3-btn m3-btn--tonal"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={recordingState !== 'idle' || isUploadingDemo}
-            title="Test with a pre-recorded .mp3, .webm, or .wav file"
+            role="tab"
+            aria-selected={activeTab === 'ask'}
+            className={`m3-tab${activeTab === 'ask' ? ' m3-tab--active' : ''}`}
+            onClick={() => setActiveTab('ask')}
           >
-            <UploadAudioIcon size={17} />
-            <span>{isUploadingDemo ? 'Uploading…' : 'Upload Demo'}</span>
+            <ChatIcon size={15} />
+            <span>Ask Meeting</span>
           </button>
+        </nav>
+      </div>
 
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="audio/*,.mp3,.webm,.wav,.m4a,.ogg"
-            style={{ display: 'none' }}
-            onChange={(e) => void handleDemoFileSelected(e)}
+      <main className="panel-main">
+        {activeTab === 'transcript' && (
+          <TranscriptTab
+            segments={segments}
+            activeSpeakers={activeSpeakers}
+            detectedSpeakers={allDetectedSpeakers}
+            localSpeakerName={localSpeakerName}
+            isLiveOverlap={isLiveOverlap}
+            isRecording={recordingState === 'recording'}
+            isOnMeetTab={isOnMeetTab}
+            micPermission={micPermission}
+            onEnableMic={() => void handleEnableMicClick()}
+            onTriggerDemoUpload={() => fileInputRef.current?.click()}
+            isUploadingDemo={isUploadingDemo}
+            meetingTitle={meetingTitle}
+            onChangeTitle={(next) => {
+              setMeetingTitle(next);
+              syncSetupIfActive(next, agendaTopics, parsedKeywords);
+            }}
+            agendaTopics={agendaTopics}
+            onAddAgendaTopic={handleAddAgendaTopic}
+            onRemoveAgendaTopic={handleRemoveAgendaTopic}
+            keywordsInput={keywordsInput}
+            onChangeKeywordsInput={(next) => {
+              setKeywordsInput(next);
+              const kwList = next
+                .split(',')
+                .map((k) => k.trim())
+                .filter(Boolean);
+              syncSetupIfActive(meetingTitle, agendaTopics, kwList);
+            }}
           />
-        </div>
-
-        {micPermission !== 'granted' && (
-          <div className="mic-permission-banner" role="status">
-            <span>Enable mic once to capture your voice separately from Meet audio.</span>
-            <button
-              type="button"
-              className="m3-btn m3-btn--outlined m3-btn--compact"
-              onClick={() => void handleEnableMicClick()}
-            >
-              Enable Mic
-            </button>
-          </div>
         )}
 
-        <SetupDrawer
-          title={meetingTitle}
-          onChangeTitle={(next) => {
-            setMeetingTitle(next);
-            syncSetupIfActive(next, agendaTopics, parsedKeywords);
-          }}
-          agendaTopics={agendaTopics}
-          onAddAgendaTopic={handleAddAgendaTopic}
-          onRemoveAgendaTopic={handleRemoveAgendaTopic}
-          keywordsInput={keywordsInput}
-          onChangeKeywordsInput={(next) => {
-            setKeywordsInput(next);
-            const kwList = next
-              .split(',')
-              .map((k) => k.trim())
-              .filter(Boolean);
-            syncSetupIfActive(meetingTitle, agendaTopics, kwList);
-          }}
-          disabled={isUploadingDemo}
-        />
-      </section>
+        {activeTab === 'facilitator' && (
+          <FacilitatorTab
+            pulse={pulse}
+            finalReport={finalReport}
+            agendaItems={agendaItems}
+            onToggleAgendaCovered={handleToggleAgendaCovered}
+            onRefreshPulse={() => void handleRefreshPulse(false)}
+            isRefreshingPulse={isRefreshingPulse}
+            canRefresh={Boolean(sessionId && segments.length > 0)}
+            onCopyMarkdown={() => void handleCopyMarkdown()}
+            onCopyFollowUpEmail={() => void handleCopyFollowUpEmail()}
+            onDownloadMarkdown={handleDownloadMarkdown}
+            hasExportableContent={hasExportableContent}
+          />
+        )}
 
-      <nav className="m3-tabs" role="tablist" aria-label="Facilitator views">
+        {activeTab === 'ask' && (
+          <AskMeetingTab
+            messages={chatMessages}
+            onAskQuestion={handleAskQuestion}
+            isAsking={isAsking}
+            hasTranscript={Boolean(sessionId && segments.length > 0)}
+          />
+        )}
+      </main>
+
+      <footer className="bottom-action-dock" aria-label="Facilitator primary actions">
         <button
           type="button"
-          role="tab"
-          aria-selected={activeTab === 'transcript'}
-          className={`m3-tab${activeTab === 'transcript' ? ' m3-tab--active' : ''}`}
-          onClick={() => setActiveTab('transcript')}
+          className={`m3-btn m3-btn--dock-primary ${
+            recordingState === 'recording' ? 'm3-btn--danger' : 'm3-btn--filled'
+          }`}
+          onClick={() => void handleStartOrStop()}
+          disabled={isBusyTransition}
         >
-          <TranscriptIcon size={16} />
-          <span>Transcript</span>
-          {segments.length > 0 && <span className="tab-badge">{segments.length}</span>}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'facilitator'}
-          className={`m3-tab${activeTab === 'facilitator' ? ' m3-tab--active' : ''}`}
-          onClick={() => setActiveTab('facilitator')}
-        >
-          <ChecklistIcon size={16} />
-          <span>Facilitator</span>
-          {pulse && pulse.action_items.length > 0 && (
-            <span className="tab-badge">{pulse.action_items.length}</span>
+          {recordingState === 'recording' ? (
+            <>
+              <StopCircleIcon size={18} />
+              <span>Stop &amp; Finalize</span>
+            </>
+          ) : (
+            <>
+              <MicIcon size={18} />
+              <span>
+                {recordingState === 'finalizing'
+                  ? 'Finalizing…'
+                  : recordingState === 'starting'
+                    ? 'Starting…'
+                    : 'Start Facilitator'}
+              </span>
+            </>
           )}
         </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'ask'}
-          className={`m3-tab${activeTab === 'ask' ? ' m3-tab--active' : ''}`}
-          onClick={() => setActiveTab('ask')}
-        >
-          <ChatIcon size={16} />
-          <span>Ask Meeting</span>
-        </button>
-      </nav>
+        {recordingState === 'idle' && (
+          <button
+            type="button"
+            className="m3-btn m3-btn--tonal m3-btn--dock-secondary"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={isUploadingDemo}
+            title="Upload demo audio (.mp3, .webm, .wav)"
+            aria-label="Upload demo audio"
+          >
+            <UploadAudioIcon size={18} />
+          </button>
+        )}
 
-      {activeTab === 'transcript' && (
-        <TranscriptTab
-          segments={segments}
-          activeSpeakers={activeSpeakers}
-          isLiveOverlap={isLiveOverlap}
-          isRecording={recordingState === 'recording'}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="audio/*,.mp3,.webm,.wav,.m4a,.ogg"
+          style={{ display: 'none' }}
+          onChange={(e) => void handleDemoFileSelected(e)}
         />
-      )}
-
-      {activeTab === 'facilitator' && (
-        <FacilitatorTab
-          pulse={pulse}
-          finalReport={finalReport}
-          agendaItems={agendaItems}
-          onToggleAgendaCovered={handleToggleAgendaCovered}
-          onRefreshPulse={() => void handleRefreshPulse(false)}
-          isRefreshingPulse={isRefreshingPulse}
-          canRefresh={Boolean(sessionId && segments.length > 0)}
-          onCopyMarkdown={() => void handleCopyMarkdown()}
-          onCopyFollowUpEmail={() => void handleCopyFollowUpEmail()}
-          onDownloadMarkdown={handleDownloadMarkdown}
-          hasExportableContent={hasExportableContent}
-        />
-      )}
-
-      {activeTab === 'ask' && (
-        <AskMeetingTab
-          messages={chatMessages}
-          onAskQuestion={handleAskQuestion}
-          isAsking={isAsking}
-          hasTranscript={Boolean(sessionId && segments.length > 0)}
-        />
-      )}
+      </footer>
 
       <Snackbar notice={snackbar} onDismiss={() => setSnackbar(null)} />
     </div>

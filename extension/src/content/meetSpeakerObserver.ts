@@ -22,7 +22,9 @@ const IGNORED_LABEL_PATTERNS = [
   /^unmute$/i,
   /^pin$/i,
   /^unpin$/i,
+  /^pin to screen$/i,
   /^more options$/i,
+  /^more actions$/i,
   /^remove$/i,
   /^turn (on|off)/i,
   /^present/i,
@@ -31,7 +33,25 @@ const IGNORED_LABEL_PATTERNS = [
   /^you are presenting$/i,
   /^bring the call back here$/i,
   /^ask gemini$/i,
+  /^reframe$/i,
+  /^apply visual effects$/i,
+  /^visual effects$/i,
+  /^backgrounds/i,
+  /^microphone/i,
+  /^camera/i,
+  /^you(?:'re| are) muted$/i,
+  /^others can't see you$/i,
+  /^meeting details$/i,
+  /^host controls$/i,
+  /^people$/i,
+  /^chat$/i,
+  /^activities$/i,
+  /^joining/i,
+  /^\d+$/,
 ];
+
+const ICON_FONT_PATTERN = /material\s*(icons|symbols)|google\s*symbols|symbols\s*(outlined|rounded|sharp)/i;
+const ICON_CLASS_PATTERN = /material-icons|material-symbols|google-symbols|google-material-icons/i;
 
 interface DocumentPictureInPictureAPI {
   window: Window | null;
@@ -99,6 +119,8 @@ class MeetSpeakerObserver {
   private detectedLocalUserName: string | undefined;
   private knownParticipants: string[] = [];
   private lastSentRosterKey = '';
+  private lastLiveRosterKey = '';
+  private lastPathname = window.location.pathname;
 
   private readonly handlePipEnter = (): void => {
     if (!this.isObserving) return;
@@ -106,78 +128,92 @@ class MeetSpeakerObserver {
     this.sampleDom();
   };
 
-  public start(sessionId: string, startedAtMs: number): void {
-    if (this.isObserving) {
-      this.stop();
-    }
+  /**
+   * Lightweight live preview mode (active on Google Meet tabs even before recording starts).
+   * Emits ACTIVE_SPEAKERS_LIVE for UI verification without sending backend speaker batches.
+   */
+  public startPreview(): void {
+    if (this.isObserving) return;
 
-    this.sessionId = sessionId;
-    this.startedAtMs = startedAtMs;
     this.isObserving = true;
-    this.currentSpeakers = [];
-    this.currentIntervalStartSec = null;
-    this.pendingIntervals = [];
-    this.knownParticipants = [];
-    this.lastSentRosterKey = '';
-
+    this.lastPathname = window.location.pathname;
     this.attachMainObserver();
     this.attachPipObserverIfNeeded();
 
     const docPiP = (window as WindowWithDocPiP).documentPictureInPicture;
     docPiP?.addEventListener('enter', this.handlePipEnter);
 
-    this.sampleDom();
-    this.flushBatch();
+    this.sampleDom(true);
 
+    if (this.sampleTimer !== null) {
+      window.clearInterval(this.sampleTimer);
+    }
     this.sampleTimer = window.setInterval(() => {
       if (this.isObserving) {
         this.attachPipObserverIfNeeded();
         this.sampleDom();
       }
     }, SAMPLE_INTERVAL_MS);
+  }
 
+  public requestSnapshot(): void {
+    if (!this.isObserving) {
+      this.startPreview();
+      return;
+    }
+    this.attachPipObserverIfNeeded();
+    this.sampleDom(true);
+  }
+
+  public start(sessionId: string, startedAtMs: number): void {
+    this.sessionId = sessionId;
+    this.startedAtMs = startedAtMs;
+    this.currentSpeakers = [];
+    this.currentIntervalStartSec = null;
+    this.pendingIntervals = [];
+    this.knownParticipants = [];
+    this.lastSentRosterKey = '';
+    this.lastLiveRosterKey = '';
+    this.lastPathname = window.location.pathname;
+
+    if (!this.isObserving) {
+      this.startPreview();
+    } else {
+      this.attachMainObserver();
+      this.attachPipObserverIfNeeded();
+      this.sampleDom(true);
+    }
+
+    this.flushBatch();
+
+    if (this.flushTimer !== null) {
+      window.clearInterval(this.flushTimer);
+    }
     this.flushTimer = window.setInterval(() => {
-      if (this.isObserving) {
+      if (this.sessionId) {
         this.flushBatch();
       }
     }, BATCH_FLUSH_INTERVAL_MS);
   }
 
   public stop(): void {
-    if (!this.isObserving) return;
-
-    const nowSec = this.elapsedSec();
-    this.closeCurrentInterval(nowSec, true);
-    this.flushBatch();
-
-    this.isObserving = false;
-    this.sessionId = null;
-
-    const docPiP = (window as WindowWithDocPiP).documentPictureInPicture;
-    docPiP?.removeEventListener('enter', this.handlePipEnter);
-
-    this.mainObserver?.disconnect();
-    this.mainObserver = null;
-    this.pipObserver?.disconnect();
-    this.pipObserver = null;
-    this.observedPipDoc = null;
-
-    if (this.sampleTimer !== null) {
-      window.clearInterval(this.sampleTimer);
-      this.sampleTimer = null;
+    if (this.sessionId) {
+      const nowSec = this.elapsedSec();
+      this.closeCurrentInterval(nowSec, true);
+      this.flushBatch();
     }
+
+    this.sessionId = null;
+    this.currentIntervalStartSec = null;
+    this.pendingIntervals = [];
+
     if (this.flushTimer !== null) {
       window.clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
 
-    this.sendToBackground({
-      type: 'ACTIVE_SPEAKERS_LIVE',
-      speakers: [],
-      isOverlap: false,
-      localUserName: this.detectedLocalUserName,
-      participants: this.knownParticipants,
-    });
+    // Keep live preview running on Meet tab so speakers remain visible when idle
+    this.sampleDom(true);
   }
 
   private scheduleSample = (): void => {
@@ -192,7 +228,8 @@ class MeetSpeakerObserver {
   };
 
   private attachMainObserver(): void {
-    const targetRoot = document.querySelector('[role="main"]') ?? document.body;
+    this.mainObserver?.disconnect();
+    const targetRoot = document.body;
     if (!targetRoot) return;
     this.mainObserver = new MutationObserver(this.scheduleSample);
     this.mainObserver.observe(targetRoot, {
@@ -245,43 +282,77 @@ class MeetSpeakerObserver {
     return Math.max(0, Number(((Date.now() - this.startedAtMs) / 1000).toFixed(2)));
   }
 
-  private sampleDom(): void {
+  private sampleDom(forceBroadcast = false): void {
     try {
+      // Reset cached roster when navigating between Meet lobby and a meeting room
+      if (window.location.pathname !== this.lastPathname) {
+        this.lastPathname = window.location.pathname;
+        this.knownParticipants = [];
+        this.detectedLocalUserName = undefined;
+        this.currentSpeakers = [];
+        this.currentIntervalStartSec = null;
+        this.lastLiveRosterKey = '';
+        forceBroadcast = true;
+      }
+
       const docs = this.getActiveDocuments();
       this.detectLocalPresenterBannerName(docs);
 
       const tiles = docs.flatMap((doc) => this.discoverParticipantTiles(doc));
       const speakingNames = new Set<string>();
-      const participantSet = new Set<string>(this.knownParticipants);
+      const participantSet = new Set<string>(this.sessionId ? this.knownParticipants : []);
+      let sawSelfTile = false;
+
+      // In a solo call, the lone visible tile is the local user
+      if (tiles.length === 1 && !tiles[0].isSelf && tiles[0].name && tiles[0].name.toLowerCase() !== 'you') {
+        this.detectedLocalUserName = this.detectedLocalUserName ?? tiles[0].name;
+      }
 
       for (const tile of tiles) {
-        if (tile.isSelf && tile.name && tile.name.toLowerCase() !== 'you') {
-          this.detectedLocalUserName = tile.name;
-        } else if (!tile.isSelf && tile.name) {
+        if (tile.isSelf) {
+          sawSelfTile = true;
+          if (tile.name && tile.name.toLowerCase() !== 'you') {
+            this.detectedLocalUserName = tile.name;
+          }
+        } else if (tile.name) {
           participantSet.add(tile.name);
         }
 
         if (tile.isSpeaking && tile.name) {
-          speakingNames.add(tile.name);
+          const speakingLabel =
+            tile.isSelf && this.detectedLocalUserName ? this.detectedLocalUserName : tile.name;
+          speakingNames.add(speakingLabel);
         }
+      }
+
+      // Always include the current user in the detected speaker list so users can verify their own name
+      const selfDisplayName = this.detectedLocalUserName ?? (sawSelfTile ? 'You' : undefined);
+      if (selfDisplayName) {
+        participantSet.add(selfDisplayName);
       }
 
       this.knownParticipants = Array.from(participantSet).sort((a, b) => a.localeCompare(b));
 
       const nextSpeakers = Array.from(speakingNames).sort((a, b) => a.localeCompare(b));
       const changed = !this.areSpeakerListsEqual(this.currentSpeakers, nextSpeakers);
+      const liveRosterKey = `${this.detectedLocalUserName ?? ''}|${this.knownParticipants.join(',')}`;
+      const rosterChanged = liveRosterKey !== this.lastLiveRosterKey;
 
       if (changed) {
-        const nowSec = this.elapsedSec();
-        this.closeCurrentInterval(nowSec, false);
-
+        if (this.sessionId) {
+          const nowSec = this.elapsedSec();
+          this.closeCurrentInterval(nowSec, false);
+          this.currentIntervalStartSec = nextSpeakers.length > 0 ? nowSec : null;
+        }
         this.currentSpeakers = nextSpeakers;
-        this.currentIntervalStartSec = nextSpeakers.length > 0 ? nowSec : null;
+      }
 
+      if (forceBroadcast || changed || rosterChanged) {
+        this.lastLiveRosterKey = liveRosterKey;
         this.sendToBackground({
           type: 'ACTIVE_SPEAKERS_LIVE',
-          speakers: nextSpeakers,
-          isOverlap: nextSpeakers.length > 1,
+          speakers: this.currentSpeakers,
+          isOverlap: this.currentSpeakers.length > 1,
           localUserName: this.detectedLocalUserName,
           participants: this.knownParticipants,
         });
@@ -394,31 +465,86 @@ class MeetSpeakerObserver {
     return tiles;
   }
 
-  private extractParticipantName(tileEl: HTMLElement): { name: string | null; isSelf: boolean } {
-    let rawName: string | null = null;
-
-    const selfNameEl = tileEl.querySelector<HTMLElement>('[data-self-name]');
-    if (selfNameEl) {
-      rawName =
-        selfNameEl.textContent?.trim() || selfNameEl.getAttribute('data-self-name')?.trim() || null;
+  private isIconOrControlElement(el: HTMLElement): boolean {
+    if (
+      el.closest(
+        'button, [role="button"], [role="menu"], [role="menuitem"], [role="tooltip"], [aria-hidden="true"], i, svg',
+      )
+    ) {
+      return true;
     }
 
-    if (!rawName) {
-      const tooltipEl = tileEl.querySelector<HTMLElement>('[data-tooltip-id], [aria-label]');
-      const labelCandidate =
-        tooltipEl?.textContent?.trim() || tooltipEl?.getAttribute('aria-label')?.trim() || '';
-      if (labelCandidate && this.isPlausibleName(labelCandidate)) {
-        rawName = labelCandidate;
+    const className = typeof el.className === 'string' ? el.className : '';
+    if (className && ICON_CLASS_PATTERN.test(className)) {
+      return true;
+    }
+
+    const view = el.ownerDocument.defaultView ?? window;
+    const style = view.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return true;
+    }
+    if (ICON_FONT_PATTERN.test(style.fontFamily)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private extractParticipantName(tileEl: HTMLElement): { name: string | null; isSelf: boolean } {
+    let rawName: string | null = null;
+    let matchedSelfAttr = false;
+
+    // 1. Explicit Google Meet self-name / participant name element
+    const selfNameEl = tileEl.querySelector<HTMLElement>('[data-self-name]');
+    if (selfNameEl && !this.isIconOrControlElement(selfNameEl)) {
+      const candidate =
+        selfNameEl.textContent?.trim() || selfNameEl.getAttribute('data-self-name')?.trim() || '';
+      if (candidate && this.isPlausibleName(candidate)) {
+        rawName = candidate;
+        matchedSelfAttr = true;
       }
     }
 
+    // 2. Visible non-button, non-icon leaf text nodes inside the tile
+    //    Prefer the bottom-left name badge area where Google Meet renders participant names.
     if (!rawName) {
-      const leafSpans = tileEl.querySelectorAll<HTMLElement>('span, div');
-      for (const el of leafSpans) {
+      const tileRect = tileEl.getBoundingClientRect();
+      const bottomThreshold = tileRect.top + tileRect.height * 0.52;
+      let fallbackCandidate: string | null = null;
+
+      const leafNodes = tileEl.querySelectorAll<HTMLElement>('span, div');
+      for (const el of leafNodes) {
         if (el.children.length > 0) continue;
         const text = el.textContent?.trim() ?? '';
-        if (this.isPlausibleName(text)) {
+        if (!this.isPlausibleName(text)) continue;
+        if (this.isIconOrControlElement(el)) continue;
+
+        const elRect = el.getBoundingClientRect();
+        if (elRect.width === 0 || elRect.height === 0) continue;
+
+        if (elRect.bottom >= bottomThreshold) {
           rawName = text;
+          break;
+        }
+        if (!fallbackCandidate) {
+          fallbackCandidate = text;
+        }
+      }
+
+      if (!rawName && fallbackCandidate) {
+        rawName = fallbackCandidate;
+      }
+    }
+
+    // 3. Fallback to non-control aria-label if no visible text node matched
+    if (!rawName) {
+      const labelledNodes = tileEl.querySelectorAll<HTMLElement>('[aria-label]');
+      for (const el of labelledNodes) {
+        if (this.isIconOrControlElement(el)) continue;
+        const labelCandidate = el.getAttribute('aria-label')?.trim() ?? '';
+        if (labelCandidate && this.isPlausibleName(labelCandidate)) {
+          rawName = labelCandidate;
           break;
         }
       }
@@ -427,6 +553,7 @@ class MeetSpeakerObserver {
     if (!rawName) return { name: null, isSelf: false };
 
     const isSelf =
+      matchedSelfAttr ||
       /\(you(?:,\s*presenting)?\)/i.test(rawName) ||
       /^you$/i.test(rawName) ||
       (Boolean(this.detectedLocalUserName) &&
@@ -445,7 +572,12 @@ class MeetSpeakerObserver {
 
   private isPlausibleName(text: string): boolean {
     if (!text || text.length < 2 || text.length > 60) return false;
+    // Reject timestamps (e.g. 14:04)
     if (/^\d+:\d+$/.test(text)) return false;
+    // Reject Material Symbols / Google Icons snake_case ligatures (e.g. frame_person, more_vert, mic_off)
+    if (/[a-z0-9]_[a-z0-9]/i.test(text)) return false;
+    // Reject meeting codes like ioh-fpzv-tkc
+    if (/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/i.test(text)) return false;
     return !IGNORED_LABEL_PATTERNS.some((pattern) => pattern.test(text));
   }
 
@@ -541,6 +673,8 @@ class MeetSpeakerObserver {
 }
 
 const observer = new MeetSpeakerObserver();
+// Begin lightweight live speaker preview immediately on Google Meet pages
+observer.startPreview();
 
 chrome.runtime.onMessage.addListener(
   (message: BackgroundToContentMessage, _sender, sendResponse) => {
@@ -553,6 +687,10 @@ chrome.runtime.onMessage.addListener(
         return;
       case 'CONTENT_STOP_OBSERVING':
         observer.stop();
+        sendResponse({ ok: true });
+        return;
+      case 'CONTENT_REQUEST_SPEAKER_SNAPSHOT':
+        observer.requestSnapshot();
         sendResponse({ ok: true });
         return;
       default:
