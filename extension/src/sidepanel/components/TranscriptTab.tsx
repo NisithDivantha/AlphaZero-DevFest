@@ -1,16 +1,37 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactElement } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactElement,
+} from "react";
 import facilitatorLogoUrl from "../../assets/facilitator-logo.svg";
-import type { InsightLanguage, TranscriptSegment } from "../../shared/messages";
+import type { AskCitation, InsightLanguage, TranscriptSegment } from "../../shared/messages";
 import type { LocalMicMeterState } from "../hooks/useLocalMicMeter";
-import { AddIcon, CloseIcon, MicIcon, OverlapIcon, TuneIcon } from "./Icons";
+import {
+  AddIcon,
+  CloseIcon,
+  LayoutSidebarIcon,
+  MicIcon,
+  MicOffIcon,
+  OverlapIcon,
+  TuneIcon,
+} from "./Icons";
 import { SetupDrawer } from "./SetupDrawer";
 
 const FACILITATOR_LANGUAGES: InsightLanguage[] = ["English", "Sinhala"];
+const SPEAKER_PALETTE_SIZE = 5;
+const LAYOUT_TIP_DISMISSED_KEY = "facilitatorSidebarTipDismissed";
 
 interface TranscriptTabProps {
   segments: TranscriptSegment[];
   activeSpeakers: string[];
   detectedSpeakers: string[];
+  mutedSpeakers: string[];
+  speakerTalkTimeSec: Record<string, number>;
+  highlightedCitation: { citation: AskCitation; nonce: number } | null;
   localSpeakerName: string;
   localUserMuted: boolean;
   micMeter: LocalMicMeterState;
@@ -19,6 +40,7 @@ interface TranscriptTabProps {
   totalTokensUsed: number;
   isLiveOverlap: boolean;
   isRecording: boolean;
+  isStoppingOrFinalizing: boolean;
   isOnMeetTab: boolean;
   micPermission: "granted" | "prompt" | "denied";
   onEnableMic: () => void;
@@ -41,6 +63,14 @@ function formatTimestamp(seconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatTalkDuration(seconds: number): string {
+  const safe = Math.max(0, Math.round(seconds));
+  if (safe < 60) return `${safe}s`;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
 function getInitials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return "?";
@@ -50,9 +80,11 @@ function getInitials(name: string): string {
 
 interface GroupedTranscriptBubble {
   id: string;
+  segmentIds: string[];
   speaker: string;
   track: TranscriptSegment["track"];
   startTimestampSec: number;
+  endTimestampSec: number;
   texts: string[];
   isOverlap: boolean;
   overlapSpeakers: string[];
@@ -66,6 +98,8 @@ function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscr
     const last = groups[groups.length - 1];
 
     if (last && last.speaker.trim().toLowerCase() === speakerKey && last.track === seg.track) {
+      last.segmentIds.push(seg.id);
+      last.endTimestampSec = Math.max(last.endTimestampSec, seg.timestamp_sec);
       last.texts.push(seg.text);
       if (seg.is_overlap) {
         last.isOverlap = true;
@@ -78,9 +112,11 @@ function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscr
     } else {
       groups.push({
         id: seg.id,
+        segmentIds: [seg.id],
         speaker: seg.speaker,
         track: seg.track,
         startTimestampSec: seg.timestamp_sec,
+        endTimestampSec: seg.timestamp_sec,
         texts: [seg.text],
         isOverlap: seg.is_overlap,
         overlapSpeakers: [...seg.overlap_speakers],
@@ -91,10 +127,58 @@ function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscr
   return groups;
 }
 
+function findMatchingBubbleId(
+  bubbles: GroupedTranscriptBubble[],
+  citation: AskCitation,
+): string | null {
+  if (bubbles.length === 0) return null;
+
+  // 1. Exact segment ID match
+  const exact = bubbles.find((b) => b.segmentIds.includes(citation.segment_id));
+  if (exact) return exact.id;
+
+  const citedSpeaker = citation.speaker.trim().toLowerCase();
+  const distanceToBubble = (b: GroupedTranscriptBubble): number => {
+    if (citation.timestamp_sec >= b.startTimestampSec && citation.timestamp_sec <= b.endTimestampSec) {
+      return 0;
+    }
+    return Math.min(
+      Math.abs(citation.timestamp_sec - b.startTimestampSec),
+      Math.abs(citation.timestamp_sec - b.endTimestampSec),
+    );
+  };
+
+  // 2. Same speaker closest in time (within 30s)
+  let bestSameSpeaker: { id: string; dist: number } | null = null;
+  for (const b of bubbles) {
+    if (b.speaker.trim().toLowerCase() !== citedSpeaker) continue;
+    const dist = distanceToBubble(b);
+    if (!bestSameSpeaker || dist < bestSameSpeaker.dist) {
+      bestSameSpeaker = { id: b.id, dist };
+    }
+  }
+  if (bestSameSpeaker && bestSameSpeaker.dist <= 30) {
+    return bestSameSpeaker.id;
+  }
+
+  // 3. Closest bubble by timestamp overall
+  let bestAny: { id: string; dist: number } | null = null;
+  for (const b of bubbles) {
+    const dist = distanceToBubble(b);
+    if (!bestAny || dist < bestAny.dist) {
+      bestAny = { id: b.id, dist };
+    }
+  }
+  return bestAny?.id ?? null;
+}
+
 export function TranscriptTab({
   segments,
   activeSpeakers,
   detectedSpeakers,
+  mutedSpeakers,
+  speakerTalkTimeSec,
+  highlightedCitation,
   localSpeakerName,
   localUserMuted,
   micMeter,
@@ -103,6 +187,7 @@ export function TranscriptTab({
   totalTokensUsed,
   isLiveOverlap,
   isRecording,
+  isStoppingOrFinalizing,
   isOnMeetTab,
   micPermission,
   onEnableMic,
@@ -117,24 +202,135 @@ export function TranscriptTab({
   keywordsInput,
   onChangeKeywordsInput,
 }: TranscriptTabProps): ReactElement {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const bubbleRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const skipAutoScrollRef = useRef(false);
+
   const [setupDone, setSetupDone] = useState(false);
   const [draftTopic, setDraftTopic] = useState("");
+  const [layoutTipDismissed, setLayoutTipDismissed] = useState(false);
+  const [canScrollTop, setCanScrollTop] = useState(false);
+  const [canScrollBottom, setCanScrollBottom] = useState(false);
+  const [highlightedBubbleId, setHighlightedBubbleId] = useState<string | null>(null);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const stored = await chrome.storage.local.get(LAYOUT_TIP_DISMISSED_KEY);
+        if (stored[LAYOUT_TIP_DISMISSED_KEY] === true) {
+          setLayoutTipDismissed(true);
+        }
+      } catch {
+        // Ignore storage unavailable outside extension context
+      }
+    })();
+  }, []);
+
+  const handleDismissLayoutTip = useCallback(() => {
+    setLayoutTipDismissed(true);
+    try {
+      void chrome.storage.local.set({ [LAYOUT_TIP_DISMISSED_KEY]: true });
+    } catch {
+      // Ignore outside extension context
+    }
+  }, []);
 
   const groupedBubbles = useMemo(() => groupConsecutiveSegments(segments), [segments]);
   const showLiveActivityBubble = isRecording && (activeSpeakers.length > 0 || inFlightClips > 0);
   const showLiveStats = isRecording || clipsSent > 0 || totalTokensUsed > 0;
+  const showOnboarding = segments.length === 0 && !isRecording && !isStoppingOrFinalizing;
+
+  const updateScrollFades = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      setCanScrollTop(false);
+      setCanScrollBottom(false);
+      return;
+    }
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 4) {
+      setCanScrollTop(false);
+      setCanScrollBottom(false);
+      return;
+    }
+    setCanScrollTop(el.scrollTop > 6);
+    setCanScrollBottom(el.scrollTop < maxScroll - 6);
+  }, []);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [groupedBubbles.length, segments.length, showLiveActivityBubble]);
+    const el = scrollRef.current;
+    if (!el) return;
+    updateScrollFades();
+    const ro = new ResizeObserver(() => updateScrollFades());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [updateScrollFades, showOnboarding]);
 
-  const showOnboarding = segments.length === 0 && !isRecording;
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => updateScrollFades());
+    return () => window.cancelAnimationFrame(raf);
+  }, [groupedBubbles.length, segments.length, showLiveActivityBubble, updateScrollFades]);
+
+  useEffect(() => {
+    if (skipAutoScrollRef.current) {
+      skipAutoScrollRef.current = false;
+      return;
+    }
+    if (!isRecording && highlightedCitation) return;
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [groupedBubbles.length, segments.length, showLiveActivityBubble, isRecording, highlightedCitation]);
+
+  // Jump to and briefly highlight a clicked citation from Ask Meeting
+  useEffect(() => {
+    if (!highlightedCitation) return;
+    const matchId = findMatchingBubbleId(groupedBubbles, highlightedCitation.citation);
+    if (!matchId) return;
+
+    skipAutoScrollRef.current = true;
+    setHighlightedBubbleId(matchId);
+
+    const raf = window.requestAnimationFrame(() => {
+      const targetEl = bubbleRefs.current.get(matchId);
+      targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+      window.setTimeout(() => updateScrollFades(), 320);
+    });
+
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedBubbleId((prev) => (prev === matchId ? null : prev));
+    }, 2800);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(clearTimer);
+    };
+  }, [groupedBubbles, highlightedCitation, updateScrollFades]);
+
+  const talkTimeEntries = useMemo(() => {
+    const totalSec = detectedSpeakers.reduce(
+      (sum, name) => sum + (speakerTalkTimeSec[name.trim().toLowerCase()] ?? 0),
+      0,
+    );
+    const entries = detectedSpeakers.map((name, idx) => {
+      const key = name.trim().toLowerCase();
+      const seconds = speakerTalkTimeSec[key] ?? 0;
+      const pct = totalSec > 0 ? Math.round((seconds / totalSec) * 100) : 0;
+      return {
+        name,
+        key,
+        seconds,
+        pct,
+        colorIndex: idx % SPEAKER_PALETTE_SIZE,
+      };
+    });
+    return { totalSec, entries };
+  }, [detectedSpeakers, speakerTalkTimeSec]);
   const micGranted = micPermission === "granted";
   const showSpeakersPanel =
     isOnMeetTab || isRecording || activeSpeakers.length > 0 || detectedSpeakers.length > 0;
   const showSpeakingNowRow = isOnMeetTab || isRecording || activeSpeakers.length > 0;
   const activeSpeakerKeys = new Set(activeSpeakers.map((name) => name.toLowerCase()));
+  const mutedSpeakerKeys = new Set(mutedSpeakers.map((name) => name.trim().toLowerCase()));
   const localKey = localSpeakerName.trim().toLowerCase();
   const hasRemoteSpeaker = activeSpeakers.some((name) => {
     const key = name.trim().toLowerCase();
@@ -188,7 +384,11 @@ export function TranscriptTab({
               activeSpeakers.length === 0 ? " speaking-names--idle" : ""
             }`}
           >
-            {activeSpeakers.length > 0 ? activeSpeakers.join(", ") : "No one speaking"}
+            {isStoppingOrFinalizing
+              ? "Session paused — finalizing…"
+              : activeSpeakers.length > 0
+                ? activeSpeakers.join(", ")
+                : "No one speaking"}
           </span>
           {isLiveOverlap && (
             <span className="speaking-overlap-icon" aria-hidden="true">
@@ -246,40 +446,97 @@ export function TranscriptTab({
       <div className="detected-speakers-row">
         <div className="detected-speakers-header">
           <span className="detected-speakers-label">Detected Speakers</span>
-          {detectedSpeakers.length > 0 && (
-            <span className="card-count">{detectedSpeakers.length}</span>
-          )}
+          <span className="detected-speakers-meta">
+            {talkTimeEntries.totalSec >= 1 && (
+              <span className="talk-time-total">
+                {formatTalkDuration(talkTimeEntries.totalSec)} talk time
+              </span>
+            )}
+            {detectedSpeakers.length > 0 && (
+              <span className="card-count">{detectedSpeakers.length}</span>
+            )}
+          </span>
         </div>
 
-        {detectedSpeakers.length > 0 ? (
-          <div className="detected-speakers-list">
-            {detectedSpeakers.map((name) => {
-              const isCurrentlySpeaking = activeSpeakerKeys.has(name.toLowerCase());
-              const isLocalUser =
-                localSpeakerName.toLowerCase() !== "you" &&
-                name.toLowerCase() === localSpeakerName.toLowerCase();
-              return (
-                <span
-                  key={name}
-                  className={`speaker-tag${
-                    isCurrentlySpeaking ? " speaker-tag--speaking" : ""
-                  }`}
-                >
+        {talkTimeEntries.entries.length > 0 ? (
+          <>
+            <div className="detected-speakers-list">
+              {talkTimeEntries.entries.map((entry) => {
+                const isCurrentlySpeaking = activeSpeakerKeys.has(entry.key);
+                const isLocalUser =
+                  localSpeakerName.toLowerCase() !== "you" &&
+                  entry.key === localSpeakerName.toLowerCase();
+                const isMuted =
+                  !isCurrentlySpeaking &&
+                  (mutedSpeakerKeys.has(entry.key) || (isLocalUser && localUserMuted));
+                const hasTalkTime = entry.seconds >= 1;
+                return (
                   <span
-                    className={`speaker-tag-dot${
+                    key={entry.name}
+                    className={`speaker-tag${
                       isCurrentlySpeaking
-                        ? isLiveOverlap
-                          ? " speaker-tag-dot--overlap"
-                          : " speaker-tag-dot--active"
-                        : ""
+                        ? " speaker-tag--speaking"
+                        : isMuted
+                          ? " speaker-tag--muted"
+                          : ""
                     }`}
-                    aria-hidden="true"
-                  />
-                  <span>{isLocalUser ? `${name} (You)` : name}</span>
-                </span>
-              );
-            })}
-          </div>
+                    title={isMuted ? `${entry.name} is muted` : undefined}
+                  >
+                    <span
+                      className={`speaker-tag-dot${
+                        isCurrentlySpeaking
+                          ? isLiveOverlap
+                            ? " speaker-tag-dot--overlap"
+                            : " speaker-tag-dot--active"
+                          : hasTalkTime
+                            ? ` speaker-palette-dot--${entry.colorIndex}`
+                            : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{isLocalUser ? `${entry.name} (You)` : entry.name}</span>
+                    {isMuted && (
+                      <span
+                        className="speaker-tag-muted-icon"
+                        aria-label="Muted"
+                        title="Muted"
+                      >
+                        <MicOffIcon size={12} />
+                      </span>
+                    )}
+                    {hasTalkTime && (
+                      <span className="speaker-tag-time">
+                        {formatTalkDuration(entry.seconds)}
+                        {talkTimeEntries.totalSec >= 1 ? ` · ${entry.pct}%` : ""}
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+
+            {talkTimeEntries.totalSec >= 1 && (
+              <div
+                className="talk-time-bar"
+                role="img"
+                aria-label={`Speaker talk time distribution: ${talkTimeEntries.entries
+                  .filter((e) => e.seconds >= 1)
+                  .map((e) => `${e.name} ${e.pct}%`)
+                  .join(", ")}`}
+              >
+                {talkTimeEntries.entries
+                  .filter((e) => e.seconds >= 1)
+                  .map((entry) => (
+                    <span
+                      key={entry.key}
+                      className={`talk-time-segment speaker-palette-bar--${entry.colorIndex}`}
+                      style={{ flexGrow: entry.seconds }}
+                      title={`${entry.name}: ${formatTalkDuration(entry.seconds)} (${entry.pct}%)`}
+                    />
+                  ))}
+              </div>
+            )}
+          </>
         ) : (
           <span className="muted-note">Detecting speakers…</span>
         )}
@@ -328,8 +585,17 @@ export function TranscriptTab({
         </div>
       )}
 
-      <div className={`scroll-content${showOnboarding ? " scroll-content--centered" : ""}`}>
-        {showOnboarding && speakersPanelNode}
+      <div className="transcript-scroll-shell">
+        <div
+          className={`scroll-fade scroll-fade--top${canScrollTop ? " scroll-fade--visible" : ""}`}
+          aria-hidden="true"
+        />
+        <div
+          ref={scrollRef}
+          onScroll={updateScrollFades}
+          className={`scroll-content${showOnboarding ? " scroll-content--centered" : ""}`}
+        >
+          {showOnboarding && speakersPanelNode}
 
         {showOnboarding ? (
           !micGranted ? (
@@ -469,11 +735,6 @@ export function TranscriptTab({
                 </div>
               </div>
 
-              <p className="meet-layout-tip">
-                For the best speaker compatibility, switch Google Meet to <strong>Sidebar</strong>{" "}
-                layout (More options → Change layout → Sidebar).
-              </p>
-
               <div className="setup-guide-footer">
                 <button
                   type="button"
@@ -507,11 +768,6 @@ export function TranscriptTab({
                     : "Click Start Facilitator below when you are ready."}
                 </p>
               </div>
-              <p className="meet-layout-tip">
-                For the best speaker compatibility, switch Google Meet to <strong>Sidebar</strong>{" "}
-                layout (More options → Change layout → Sidebar).
-              </p>
-
               <button
                 type="button"
                 className="m3-btn m3-btn--outlined m3-btn--compact onboarding-edit-btn"
@@ -534,10 +790,20 @@ export function TranscriptTab({
           <>
             {groupedBubbles.map((bubble) => {
               const isLocal = bubble.track === "local";
+              const isHighlighted = highlightedBubbleId === bubble.id;
               return (
                 <article
                   key={bubble.id}
-                  className={`transcript-card${isLocal ? " transcript-card--local" : ""}`}
+                  ref={(node) => {
+                    if (node) {
+                      bubbleRefs.current.set(bubble.id, node);
+                    } else {
+                      bubbleRefs.current.delete(bubble.id);
+                    }
+                  }}
+                  className={`transcript-card${isLocal ? " transcript-card--local" : ""}${
+                    isHighlighted ? " transcript-card--highlighted" : ""
+                  }`}
                 >
                   <div className="transcript-card-meta">
                     <div className="speaker-identity">
@@ -588,7 +854,39 @@ export function TranscriptTab({
           </>
         )}
 
-        <div ref={bottomRef} />
+          {showOnboarding && !layoutTipDismissed && (
+            <aside className="meet-layout-banner" aria-label="Google Meet layout recommendation">
+              <span className="meet-layout-banner-icon" aria-hidden="true">
+                <LayoutSidebarIcon size={16} />
+              </span>
+              <div className="meet-layout-banner-body">
+                <span className="meet-layout-banner-title">
+                  Use <strong>Sidebar</strong> layout in Google Meet
+                </span>
+                <span className="meet-layout-banner-path">
+                  Best speaker detection · More options (⋮) → Change layout → Sidebar
+                </span>
+              </div>
+              <button
+                type="button"
+                className="meet-layout-banner-dismiss"
+                onClick={handleDismissLayoutTip}
+                aria-label="Dismiss layout tip"
+                title="Dismiss"
+              >
+                <CloseIcon size={14} />
+              </button>
+            </aside>
+          )}
+
+          <div ref={bottomRef} />
+        </div>
+        <div
+          className={`scroll-fade scroll-fade--bottom${
+            canScrollBottom ? " scroll-fade--visible" : ""
+          }`}
+          aria-hidden="true"
+        />
       </div>
     </div>
   );

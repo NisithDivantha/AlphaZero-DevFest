@@ -50,7 +50,11 @@ export function TopAppBar({
               role="status"
               aria-live="polite"
             >
-              {recordingState === 'finalizing' ? 'Finalizing…' : 'Connecting…'}
+              {recordingState === 'finalizing'
+                ? 'Finalizing…'
+                : recordingState === 'stopping'
+                  ? 'Stopping…'
+                  : 'Starting…'}
             </span>
           )}
           {recordingState === 'idle' && !backendOnline && (

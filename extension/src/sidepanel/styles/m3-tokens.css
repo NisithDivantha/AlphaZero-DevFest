@@ -70,6 +70,13 @@
   --md-sys-state-hover-layer: rgba(241, 243, 244, 0.06);
   --md-sys-state-pressed-layer: rgba(241, 243, 244, 0.10);
 
+  /* Speaker Talk-Time Palette */
+  --md-sys-color-speaker-0: #3b82f6;
+  --md-sys-color-speaker-1: #34d399;
+  --md-sys-color-speaker-2: #f5b942;
+  --md-sys-color-speaker-3: #c084fc;
+  --md-sys-color-speaker-4: #fb7185;
+
   /* Shape Tokens */
   --md-sys-shape-corner-none: 0px;
   --md-sys-shape-corner-extra-small: 4px;
@@ -168,6 +175,13 @@
   /* State Layers */
   --md-sys-state-hover-layer: rgba(31, 32, 36, 0.05);
   --md-sys-state-pressed-layer: rgba(31, 32, 36, 0.09);
+
+  /* Speaker Talk-Time Palette */
+  --md-sys-color-speaker-0: #1a73e8;
+  --md-sys-color-speaker-1: #16794b;
+  --md-sys-color-speaker-2: #c27803;
+  --md-sys-color-speaker-3: #7e22ce;
+  --md-sys-color-speaker-4: #be123c;
 }
 
 *,

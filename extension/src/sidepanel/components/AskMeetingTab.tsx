@@ -13,6 +13,7 @@ export interface ChatMessage {
 interface AskMeetingTabProps {
   messages: ChatMessage[];
   onAskQuestion: (question: string) => Promise<void>;
+  onSelectCitation: (citation: AskCitation) => void;
   isAsking: boolean;
   hasTranscript: boolean;
   isLocked: boolean;
@@ -35,6 +36,7 @@ function formatCitationTime(seconds: number): string {
 export function AskMeetingTab({
   messages,
   onAskQuestion,
+  onSelectCitation,
   isAsking,
   hasTranscript,
   isLocked,
@@ -117,12 +119,21 @@ export function AskMeetingTab({
               {msg.role === 'assistant' && msg.citations && msg.citations.length > 0 && (
                 <div className="citation-list">
                   {msg.citations.map((cit, index) => (
-                    <div key={`${msg.id}-cit-${index}`} className="citation-item">
-                      <strong>
-                        [{formatCitationTime(cit.timestamp_sec)}] {cit.speaker}:
-                      </strong>{' '}
-                      &ldquo;{cit.excerpt}&rdquo;
-                    </div>
+                    <button
+                      key={`${msg.id}-cit-${index}`}
+                      type="button"
+                      className="citation-item citation-item--clickable"
+                      onClick={() => onSelectCitation(cit)}
+                      title={`Jump to ${cit.speaker} at ${formatCitationTime(cit.timestamp_sec)} in Transcript`}
+                    >
+                      <span className="citation-header">
+                        <strong>
+                          [{formatCitationTime(cit.timestamp_sec)}] {cit.speaker}
+                        </strong>
+                        <span className="citation-jump-hint">View ↗</span>
+                      </span>
+                      <span className="citation-excerpt">&ldquo;{cit.excerpt}&rdquo;</span>
+                    </button>
                   ))}
                 </div>
               )}

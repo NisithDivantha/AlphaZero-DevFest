@@ -67,6 +67,7 @@ interface DetectedTile {
   name: string;
   isSpeaking: boolean;
   isSelf: boolean;
+  isMuted: boolean;
 }
 
 function parseMatrixScale(transform: string): number | null {
@@ -111,6 +112,7 @@ interface SpeakerSnapshotPayload {
   localUserName?: string;
   localUserMuted: boolean;
   participants: string[];
+  mutedSpeakers: string[];
 }
 
 interface WindowWithFacilitatorObserver extends Window {
@@ -135,6 +137,7 @@ class MeetSpeakerObserver {
   private detectedLocalUserName: string | undefined;
   private localUserMuted = false;
   private knownParticipants: string[] = [];
+  private mutedParticipants: string[] = [];
   private lastSentRosterKey = '';
   private lastLiveRosterKey = '';
   private lastPathname = window.location.pathname;
@@ -186,6 +189,7 @@ class MeetSpeakerObserver {
       localUserName: this.detectedLocalUserName,
       localUserMuted: this.localUserMuted,
       participants: [...this.knownParticipants],
+      mutedSpeakers: [...this.mutedParticipants],
     };
   }
 
@@ -345,12 +349,14 @@ class MeetSpeakerObserver {
 
       const tiles = docs.flatMap((doc) => this.discoverParticipantTiles(doc));
       const speakingNames = new Set<string>();
+      const mutedNames = new Set<string>();
       const participantSet = new Set<string>(this.sessionId ? this.knownParticipants : []);
       let sawSelfTile = false;
 
       // In a solo call, the lone visible tile is the local user
       if (tiles.length === 1 && tiles[0].name) {
         tiles[0].isSelf = true;
+        tiles[0].isMuted = this.localUserMuted;
         if (tiles[0].name.toLowerCase() !== 'you') {
           this.detectedLocalUserName = this.detectedLocalUserName ?? tiles[0].name;
         }
@@ -367,15 +373,20 @@ class MeetSpeakerObserver {
           }
           if (this.localUserMuted) {
             tile.isSpeaking = false;
+            tile.isMuted = true;
           }
         } else if (tile.name) {
           participantSet.add(tile.name);
         }
 
-        if (tile.isSpeaking && tile.name) {
-          const speakingLabel =
+        if (tile.name) {
+          const displayLabel =
             tile.isSelf && this.detectedLocalUserName ? this.detectedLocalUserName : tile.name;
-          speakingNames.add(speakingLabel);
+          if (tile.isSpeaking) {
+            speakingNames.add(displayLabel);
+          } else if (tile.isMuted) {
+            mutedNames.add(displayLabel);
+          }
         }
       }
 
@@ -383,6 +394,14 @@ class MeetSpeakerObserver {
       const selfDisplayName = this.detectedLocalUserName ?? (sawSelfTile ? 'You' : undefined);
       if (selfDisplayName) {
         participantSet.add(selfDisplayName);
+        if (this.localUserMuted) {
+          mutedNames.add(selfDisplayName);
+        }
+      }
+
+      // Never mark someone as muted if another tile shows them actively speaking
+      for (const speakingName of speakingNames) {
+        mutedNames.delete(speakingName);
       }
 
       // Also scan presentation headers, profile avatars, and "More options for <Name>" controls
@@ -392,10 +411,11 @@ class MeetSpeakerObserver {
       }
 
       this.knownParticipants = Array.from(participantSet).sort((a, b) => a.localeCompare(b));
+      this.mutedParticipants = Array.from(mutedNames).sort((a, b) => a.localeCompare(b));
 
       const nextSpeakers = Array.from(speakingNames).sort((a, b) => a.localeCompare(b));
       const changed = !this.areSpeakerListsEqual(this.currentSpeakers, nextSpeakers);
-      const liveRosterKey = `${this.detectedLocalUserName ?? ''}|${this.localUserMuted ? '1' : '0'}|${this.knownParticipants.join(',')}`;
+      const liveRosterKey = `${this.detectedLocalUserName ?? ''}|${this.localUserMuted ? '1' : '0'}|${this.knownParticipants.join(',')}|${this.mutedParticipants.join(',')}`;
       const rosterChanged = liveRosterKey !== this.lastLiveRosterKey;
 
       if (changed) {
@@ -416,6 +436,7 @@ class MeetSpeakerObserver {
           localUserName: this.detectedLocalUserName,
           localUserMuted: this.localUserMuted,
           participants: this.knownParticipants,
+          mutedSpeakers: this.mutedParticipants,
         });
       }
     } catch {
@@ -563,8 +584,9 @@ class MeetSpeakerObserver {
 
       const { name, isSelf } = this.extractParticipantName(tileEl);
       if (!name) continue;
-      const isSpeaking = this.isTileSpeaking(tileEl, isSelf);
-      tiles.push({ name, isSpeaking, isSelf });
+      const isMuted = isSelf ? this.localUserMuted : this.hasVisibleMuteBadge(tileEl);
+      const isSpeaking = isMuted ? false : this.isTileSpeaking(tileEl, isSelf);
+      tiles.push({ name, isSpeaking, isSelf, isMuted });
     }
 
     return tiles;

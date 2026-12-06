@@ -267,9 +267,12 @@ class IndependentTrackRecorder {
 
 class DualStreamAudioController {
   private audioContext: AudioContext | null = null;
+  private localAudioContext: AudioContext | null = null;
+  private localGainNode: GainNode | null = null;
   private remoteRecorder: IndependentTrackRecorder | null = null;
   private localRecorder: IndependentTrackRecorder | null = null;
   private localStream: MediaStream | null = null;
+  private localUserMuted = false;
   private isCapturing = false;
   private currentSessionId = '';
   private clipsSent = 0;
@@ -313,6 +316,13 @@ class DualStreamAudioController {
   }
 
   public setLocalMicMuted(muted: boolean): void {
+    this.localUserMuted = muted;
+    if (this.localGainNode && this.localAudioContext) {
+      this.localGainNode.gain.setValueAtTime(
+        muted ? 0 : 1,
+        this.localAudioContext.currentTime,
+      );
+    }
     if (this.localStream) {
       for (const track of this.localStream.getAudioTracks()) {
         track.enabled = !muted;
@@ -334,6 +344,7 @@ class DualStreamAudioController {
     }
 
     this.currentSessionId = params.sessionId;
+    this.localUserMuted = Boolean(params.localUserMuted);
     this.clipsSent = 0;
     this.inFlightClips = 0;
     this.totalTokensUsed = 0;
@@ -419,19 +430,36 @@ class DualStreamAudioController {
         video: false,
       });
 
-      const initiallyMuted = Boolean(params.localUserMuted);
+      // Apply the latest mute state (may have been updated via OFFSCREEN_SET_LOCAL_MIC_MUTED
+      // while getUserMedia was resolving). Route through a dedicated GainNode mute gate so
+      // muted periods produce guaranteed digital silence on every browser/OS audio stack,
+      // while remaining completely isolated from the remote tab audio stream.
+      const mutedNow = this.localUserMuted;
       for (const track of localStream.getAudioTracks()) {
-        track.enabled = !initiallyMuted;
+        track.enabled = !mutedNow;
       }
       this.localStream = localStream;
 
+      const localAudioContext = new AudioContext();
+      const localSource = localAudioContext.createMediaStreamSource(localStream);
+      const localGainNode = localAudioContext.createGain();
+      localGainNode.gain.setValueAtTime(mutedNow ? 0 : 1, localAudioContext.currentTime);
+      const localDest = localAudioContext.createMediaStreamDestination();
+      localSource.connect(localGainNode);
+      localGainNode.connect(localDest);
+      if (localAudioContext.state === 'suspended') {
+        await localAudioContext.resume();
+      }
+      this.localAudioContext = localAudioContext;
+      this.localGainNode = localGainNode;
+
       this.localRecorder = new IndependentTrackRecorder({
         track: 'local',
-        stream: localStream,
+        stream: localDest.stream,
         sessionId: params.sessionId,
         apiBaseUrl: params.apiBaseUrl,
         startedAtMs: params.startedAtMs,
-        initialMuted: initiallyMuted,
+        initialMuted: mutedNow,
         statsReporter,
       });
       this.localRecorder.start();
@@ -462,15 +490,35 @@ class DualStreamAudioController {
     outputLanguage: InsightLanguage;
   }): Promise<void> {
     this.isCapturing = false;
+    sendToBackground({
+      type: 'FINALIZATION_PROGRESS',
+      sessionId: params.sessionId,
+      stage: 'stopping_audio',
+    });
 
     const [remoteBlob, localBlob] = await Promise.all([
       this.remoteRecorder ? this.remoteRecorder.stopAndGetFullRecording() : Promise.resolve(null),
       this.localRecorder ? this.localRecorder.stopAndGetFullRecording() : Promise.resolve(null),
     ]);
 
+    if (this.localStream) {
+      for (const track of this.localStream.getTracks()) {
+        track.stop();
+      }
+    }
     this.remoteRecorder = null;
     this.localRecorder = null;
     this.localStream = null;
+    this.localGainNode = null;
+
+    if (this.localAudioContext) {
+      try {
+        await this.localAudioContext.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.localAudioContext = null;
+    }
 
     if (this.audioContext) {
       try {
@@ -480,6 +528,12 @@ class DualStreamAudioController {
       }
       this.audioContext = null;
     }
+
+    sendToBackground({
+      type: 'FINALIZATION_PROGRESS',
+      sessionId: params.sessionId,
+      stage: 'generating_report',
+    });
 
     // Finalize session on backend via Gemini File API (prefer remote full audio, fallback to local)
     const finalAudioBlob = remoteBlob ?? localBlob;
@@ -531,9 +585,23 @@ class DualStreamAudioController {
       this.remoteRecorder?.stopAndGetFullRecording(),
       this.localRecorder?.stopAndGetFullRecording(),
     ]);
+    if (this.localStream) {
+      for (const track of this.localStream.getTracks()) {
+        track.stop();
+      }
+    }
     this.remoteRecorder = null;
     this.localRecorder = null;
     this.localStream = null;
+    this.localGainNode = null;
+    if (this.localAudioContext) {
+      try {
+        await this.localAudioContext.close();
+      } catch {
+        // Ignore
+      }
+      this.localAudioContext = null;
+    }
     if (this.audioContext) {
       try {
         await this.audioContext.close();

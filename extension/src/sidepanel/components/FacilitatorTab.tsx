@@ -28,12 +28,20 @@ interface FacilitatorTabProps {
   onToggleAgendaCovered: (id: string) => void;
   onRefreshPulse: () => void;
   isRefreshingPulse: boolean;
+  isRecording: boolean;
+  nextPulseInSec: number | null;
+  lastPulseAtMs: number | null;
   canRefresh: boolean;
   onCopyMarkdown: () => void;
   onCopyFollowUpEmail: () => void;
   onDownloadMarkdown: () => void;
   hasExportableContent: boolean;
   isLocked: boolean;
+}
+
+function formatPulseTime(ms: number): string {
+  const date = new Date(ms);
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 export function FacilitatorTab({
@@ -45,6 +53,9 @@ export function FacilitatorTab({
   onToggleAgendaCovered,
   onRefreshPulse,
   isRefreshingPulse,
+  isRecording,
+  nextPulseInSec,
+  lastPulseAtMs,
   canRefresh,
   onCopyMarkdown,
   onCopyFollowUpEmail,
@@ -108,6 +119,35 @@ export function FacilitatorTab({
             <span>{isRefreshingPulse ? 'Updating…' : 'Refresh'}</span>
           </button>
         </div>
+
+        {(isRecording || finalReport || lastPulseAtMs) && (
+          <div className="pulse-status-bar" role="status" aria-live="polite">
+            <span
+              className={`pulse-status-dot${
+                isRefreshingPulse
+                  ? ' pulse-status-dot--active'
+                  : finalReport
+                    ? ' pulse-status-dot--done'
+                    : isRecording
+                      ? ' pulse-status-dot--live'
+                      : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span className="pulse-status-text">
+              {isRefreshingPulse
+                ? 'Refreshing facilitator insights…'
+                : finalReport
+                  ? 'Finalized meeting report'
+                  : isRecording
+                    ? `60s auto-pulse${nextPulseInSec !== null ? ` · Next in ${nextPulseInSec}s` : ''}`
+                    : 'Session paused'}
+            </span>
+            {lastPulseAtMs && !isRefreshingPulse && (
+              <span className="pulse-status-time">Updated {formatPulseTime(lastPulseAtMs)}</span>
+            )}
+          </div>
+        )}
 
         {!pulse && effectiveAgenda.length === 0 ? (
           <div className="empty-state">

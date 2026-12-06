@@ -9,8 +9,10 @@ import {
 } from 'react';
 import type {
   AgendaItem,
+  AskCitation,
   BackgroundToSidePanelMessage,
   FacilitatorPulse,
+  FinalizationStage,
   FinalMeetingReport,
   InsightLanguage,
   RecordingState,
@@ -91,6 +93,7 @@ export default function App(): ReactElement {
 
   const [backendOnline, setBackendOnline] = useState(true);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  const [finalizationStage, setFinalizationStage] = useState<FinalizationStage>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -102,6 +105,7 @@ export default function App(): ReactElement {
 
   const [activeSpeakers, setActiveSpeakers] = useState<string[]>([]);
   const [detectedSpeakers, setDetectedSpeakers] = useState<string[]>([]);
+  const [mutedSpeakers, setMutedSpeakers] = useState<string[]>([]);
   const [isLiveOverlap, setIsLiveOverlap] = useState(false);
   const [isOnMeetTab, setIsOnMeetTab] = useState(false);
   const [localUserMuted, setLocalUserMuted] = useState(false);
@@ -117,11 +121,31 @@ export default function App(): ReactElement {
   const [agendaItems, setAgendaItems] = useState<AgendaItem[]>([]);
   const [finalReport, setFinalReport] = useState<FinalMeetingReport | null>(null);
   const [isRefreshingPulse, setIsRefreshingPulse] = useState(false);
+  const [lastPulseAtMs, setLastPulseAtMs] = useState<number | null>(null);
+  const [nextPulseInSec, setNextPulseInSec] = useState<number | null>(null);
   const [isUploadingDemo, setIsUploadingDemo] = useState(false);
   const [micPermission, setMicPermission] = useState<'granted' | 'prompt' | 'denied'>('prompt');
 
+  const [liveTalkTimeBySpeaker, setLiveTalkTimeBySpeaker] = useState<Record<string, number>>({});
+  const [highlightedCitation, setHighlightedCitation] = useState<{
+    citation: AskCitation;
+    nonce: number;
+  } | null>(null);
+
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isAsking, setIsAsking] = useState(false);
+
+  const sessionIdRef = useRef<string | null>(sessionId);
+  sessionIdRef.current = sessionId;
+  const insightLanguageRef = useRef<InsightLanguage>(insightLanguage);
+  insightLanguageRef.current = insightLanguage;
+  const segmentsCountRef = useRef<number>(segments.length);
+  segmentsCountRef.current = segments.length;
+  const isRefreshingPulseRef = useRef<boolean>(isRefreshingPulse);
+  isRefreshingPulseRef.current = isRefreshingPulse;
+  const lastPulsedSegmentCountRef = useRef<number>(0);
+  const nextPulseAtMsRef = useRef<number | null>(null);
+  const liveTalkTimeRef = useRef<Record<string, number>>({});
 
   const [snackbar, setSnackbar] = useState<SnackbarNotice | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -188,10 +212,12 @@ export default function App(): ReactElement {
         })) as RecordingStatusSnapshot | undefined;
         if (!status) return;
         setRecordingState(status.state);
+        setFinalizationStage(status.finalizationStage ?? null);
         if (status.sessionId) setSessionId(status.sessionId);
         if (status.startedAtMs) setStartedAtMs(status.startedAtMs);
         setActiveSpeakers(status.activeSpeakers ?? []);
         setDetectedSpeakers(status.detectedSpeakers ?? []);
+        setMutedSpeakers(status.mutedSpeakers ?? []);
         setIsLiveOverlap(Boolean(status.isOverlap));
         setIsOnMeetTab(Boolean(status.isOnMeetTab));
         setLocalUserMuted(Boolean(status.localUserMuted));
@@ -308,15 +334,27 @@ export default function App(): ReactElement {
       switch (message.type) {
         case 'RECORDING_STATE_CHANGED':
           setRecordingState(message.state);
+          if (message.finalizationStage !== undefined) {
+            setFinalizationStage(message.finalizationStage);
+          } else if (message.state === 'idle' || message.state === 'recording') {
+            setFinalizationStage(null);
+          }
           if (message.sessionId) setSessionId(message.sessionId);
           setStartedAtMs(message.startedAtMs);
-          if (message.state === 'idle') {
+          if (message.state === 'idle' || message.state === 'stopping' || message.state === 'finalizing') {
             setActiveSpeakers([]);
             setIsLiveOverlap(false);
           }
           if (message.warning) {
             showSnackbar(message.warning);
           }
+          break;
+
+        case 'FINALIZATION_PROGRESS':
+          setFinalizationStage(message.stage);
+          setRecordingState(message.stage === 'generating_report' ? 'finalizing' : 'stopping');
+          setActiveSpeakers([]);
+          setIsLiveOverlap(false);
           break;
 
         case 'TRANSCRIPT_SEGMENTS_RECEIVED':
@@ -334,6 +372,9 @@ export default function App(): ReactElement {
           setIsLiveOverlap(message.isOverlap);
           if (message.localUserMuted !== undefined) {
             setLocalUserMuted(message.localUserMuted);
+          }
+          if (message.mutedSpeakers !== undefined) {
+            setMutedSpeakers(message.mutedSpeakers);
           }
           const incoming = mergeUniqueSpeakers(
             message.participants,
@@ -358,12 +399,14 @@ export default function App(): ReactElement {
         case 'FINALIZATION_COMPLETE':
           setFinalReport(message.report);
           setPulse(message.report.facilitator);
+          setLastPulseAtMs(Date.now());
           if (message.report.clean_transcript.length > 0) {
             setSegments(message.report.clean_transcript);
           }
           if (message.report.facilitator.agenda_updates.length > 0) {
             setAgendaItems(message.report.facilitator.agenda_updates);
           }
+          setFinalizationStage(null);
           setRecordingState('idle');
           setActiveTab('facilitator');
           showSnackbar('Meeting finalized! Clean transcript, summary, and email are ready.');
@@ -381,6 +424,7 @@ export default function App(): ReactElement {
         case 'EXTENSION_ERROR':
           showSnackbar(message.message, 'error');
           if (!message.recoverable) {
+            setFinalizationStage(null);
             setRecordingState('idle');
           }
           break;
@@ -416,23 +460,34 @@ export default function App(): ReactElement {
     [keywordsInput],
   );
 
-  // Refresh Facilitator Pulse handler
+  // Refresh Facilitator Pulse handler (uses refs so the 60s interval never resets when segments arrive)
   const handleRefreshPulse = useCallback(
     async (silent = false) => {
-      if (!sessionId || segments.length === 0) return;
+      const activeSessionId = sessionIdRef.current;
+      const segCount = segmentsCountRef.current;
+      if (!activeSessionId || segCount === 0 || isRefreshingPulseRef.current) return;
+
+      const lang = insightLanguageRef.current;
+      isRefreshingPulseRef.current = true;
       setIsRefreshingPulse(true);
       try {
         const nextPulse = await requestFacilitatorPulse(
-          sessionId,
-          insightLanguage,
+          activeSessionId,
+          lang,
           DEFAULT_API_BASE_URL,
         );
         setPulse(nextPulse);
+        setLastPulseAtMs(Date.now());
+        lastPulsedSegmentCountRef.current = segCount;
+        if (recordingStateRef.current === 'recording') {
+          nextPulseAtMsRef.current = Date.now() + PULSE_AUTO_REFRESH_MS;
+          setNextPulseInSec(Math.round(PULSE_AUTO_REFRESH_MS / 1000));
+        }
         if (nextPulse.agenda_updates.length > 0) {
           setAgendaItems(nextPulse.agenda_updates);
         }
         if (!silent) {
-          showSnackbar(`Facilitator pulse refreshed (${insightLanguage}).`);
+          showSnackbar(`Facilitator pulse refreshed (${lang}).`);
         }
       } catch (error) {
         if (!silent) {
@@ -442,22 +497,50 @@ export default function App(): ReactElement {
           );
         }
       } finally {
+        isRefreshingPulseRef.current = false;
         setIsRefreshingPulse(false);
       }
     },
-    [insightLanguage, segments.length, sessionId, showSnackbar],
+    [showSnackbar],
   );
 
-  // Auto-refresh Facilitator Pulse every 60s during live recording
+  // Auto-refresh Facilitator Pulse every 60s during live recording without resetting on new segments
   useEffect(() => {
-    if (recordingState !== 'recording' || !sessionId) return;
+    if (recordingState !== 'recording' || !sessionId) {
+      nextPulseAtMsRef.current = null;
+      setNextPulseInSec(null);
+      return;
+    }
+
+    nextPulseAtMsRef.current = Date.now() + PULSE_AUTO_REFRESH_MS;
+    setNextPulseInSec(Math.round(PULSE_AUTO_REFRESH_MS / 1000));
+
     const timer = window.setInterval(() => {
-      if (segments.length > 0) {
-        void handleRefreshPulse(true);
+      const targetAt = nextPulseAtMsRef.current;
+      if (!targetAt) return;
+      const remainingMs = targetAt - Date.now();
+      if (remainingMs <= 0) {
+        nextPulseAtMsRef.current = Date.now() + PULSE_AUTO_REFRESH_MS;
+        setNextPulseInSec(Math.round(PULSE_AUTO_REFRESH_MS / 1000));
+        if (
+          segmentsCountRef.current > 0 &&
+          segmentsCountRef.current !== lastPulsedSegmentCountRef.current &&
+          !isRefreshingPulseRef.current
+        ) {
+          void handleRefreshPulse(true);
+        }
+      } else {
+        setNextPulseInSec(Math.ceil(remainingMs / 1000));
       }
-    }, PULSE_AUTO_REFRESH_MS);
+    }, 1000);
+
     return () => window.clearInterval(timer);
-  }, [handleRefreshPulse, recordingState, segments.length, sessionId]);
+  }, [handleRefreshPulse, recordingState, sessionId]);
+
+  // Allow the next 60s pulse (or manual refresh) to regenerate when insight language changes
+  useEffect(() => {
+    lastPulsedSegmentCountRef.current = -1;
+  }, [insightLanguage]);
 
   // Sync setup changes to active backend session
   const syncSetupIfActive = useCallback(
@@ -515,6 +598,8 @@ export default function App(): ReactElement {
   const handleStartOrStop = async () => {
     if (recordingState === 'recording') {
       if (!sessionId) return;
+      setRecordingState('stopping');
+      setFinalizationStage('stopping_audio');
       const stopResp = (await chrome.runtime.sendMessage({
         type: 'STOP_RECORDING',
         sessionId,
@@ -522,9 +607,9 @@ export default function App(): ReactElement {
         outputLanguage: insightLanguage,
       })) as StopRecordingResponse | undefined;
       if (stopResp && !stopResp.ok && stopResp.error) {
+        setFinalizationStage(null);
+        setRecordingState('idle');
         showSnackbar(stopResp.error, 'error');
-      } else {
-        showSnackbar('Stopping capture and finalizing meeting report…');
       }
       return;
     }
@@ -566,6 +651,12 @@ export default function App(): ReactElement {
       setTotalTokensUsed(0);
       setPulse(null);
       setFinalReport(null);
+      setLastPulseAtMs(null);
+      setFinalizationStage(null);
+      lastPulsedSegmentCountRef.current = 0;
+      liveTalkTimeRef.current = {};
+      setLiveTalkTimeBySpeaker({});
+      setHighlightedCitation(null);
       setChatMessages([]);
 
       const startResp = (await chrome.runtime.sendMessage({
@@ -628,6 +719,11 @@ export default function App(): ReactElement {
       setClipsSent(0);
       setInFlightClips(0);
       setTotalTokensUsed(0);
+      setLastPulseAtMs(null);
+      lastPulsedSegmentCountRef.current = 0;
+      liveTalkTimeRef.current = {};
+      setLiveTalkTimeBySpeaker({});
+      setHighlightedCitation(null);
       setChatMessages([]);
 
       const report = await finalizeWithDemoAudio(
@@ -760,13 +856,17 @@ export default function App(): ReactElement {
     recordingState !== 'idle' || Boolean(sessionId) || isUploadingDemo;
 
   // Live read-only mic waveform & local voice activity whenever unmuted on Google Meet
+  const isStoppingOrFinalizing =
+    recordingState === 'stopping' || recordingState === 'finalizing';
   const shouldMonitorLocalMic =
     micPermission === 'granted' &&
+    !isStoppingOrFinalizing &&
     (isOnMeetTab || recordingState === 'recording') &&
     !localUserMuted;
   const micMeter = useLocalMicMeter(shouldMonitorLocalMic);
 
   const effectiveActiveSpeakers = useMemo(() => {
+    if (isStoppingOrFinalizing) return [];
     const localKey = localSpeakerName.trim().toLowerCase();
     const filteredDom = localUserMuted
       ? activeSpeakers.filter((name) => {
@@ -779,9 +879,127 @@ export default function App(): ReactElement {
       return mergeUniqueSpeakers(filteredDom, [localSpeakerName]);
     }
     return filteredDom;
-  }, [activeSpeakers, localSpeakerName, localUserMuted, micMeter.isSpeaking]);
+  }, [activeSpeakers, isStoppingOrFinalizing, localSpeakerName, localUserMuted, micMeter.isSpeaking]);
+
+  const effectiveActiveSpeakersRef = useRef<string[]>(effectiveActiveSpeakers);
+  effectiveActiveSpeakersRef.current = effectiveActiveSpeakers;
+
+  // Accumulate live speaker talk-time seconds during active recording
+  useEffect(() => {
+    if (recordingState !== 'recording') return;
+
+    let lastTickMs = Date.now();
+    let ticksSinceFlush = 0;
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const dtSec = Math.min(1, Math.max(0, (now - lastTickMs) / 1000));
+      lastTickMs = now;
+
+      const speakersNow = effectiveActiveSpeakersRef.current;
+      let changed = false;
+      for (const rawName of speakersNow) {
+        const key = rawName.trim().toLowerCase();
+        if (!key) continue;
+        liveTalkTimeRef.current[key] = (liveTalkTimeRef.current[key] ?? 0) + dtSec;
+        changed = true;
+      }
+
+      ticksSinceFlush += 1;
+      if (changed && ticksSinceFlush >= 4) {
+        ticksSinceFlush = 0;
+        setLiveTalkTimeBySpeaker({ ...liveTalkTimeRef.current });
+      }
+    }, 250);
+
+    return () => {
+      window.clearInterval(timer);
+      setLiveTalkTimeBySpeaker({ ...liveTalkTimeRef.current });
+    };
+  }, [recordingState]);
+
+  // Combine live DOM/mic talk time with transcript-based fallback (for demo audio or off-grid speakers)
+  const speakerTalkTimeSec = useMemo(() => {
+    const totals: Record<string, number> = { ...liveTalkTimeBySpeaker };
+
+    if (segments.length > 0) {
+      const estimatedFromTranscript: Record<string, number> = {};
+      for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i];
+        const key = seg.speaker.trim().toLowerCase();
+        if (!key) continue;
+        const wordCount = seg.text.trim().split(/\s+/).filter(Boolean).length;
+        let estSec = Math.max(2, Math.min(15, wordCount / 2.3));
+        const nextSame = segments.slice(i + 1).find((s) => s.speaker.trim().toLowerCase() === key);
+        if (nextSame && nextSame.timestamp_sec > seg.timestamp_sec) {
+          estSec = Math.min(estSec, Math.max(1.5, nextSame.timestamp_sec - seg.timestamp_sec));
+        }
+        estimatedFromTranscript[key] = (estimatedFromTranscript[key] ?? 0) + estSec;
+      }
+
+      for (const [key, estSec] of Object.entries(estimatedFromTranscript)) {
+        if ((totals[key] ?? 0) < 0.5) {
+          totals[key] = estSec;
+        }
+      }
+    }
+
+    return totals;
+  }, [liveTalkTimeBySpeaker, segments]);
+
+  const handleSelectCitation = useCallback((citation: AskCitation) => {
+    setHighlightedCitation({ citation, nonce: Date.now() });
+    setActiveTab('transcript');
+  }, []);
+
+  const transitionStatus = useMemo(() => {
+    if (isUploadingDemo) {
+      return {
+        title: 'Analyzing demo audio with Gemini…',
+        detail: 'Generating transcript, facilitator insights, and follow-up email',
+        step: 'Processing',
+      };
+    }
+    if (recordingState === 'starting') {
+      return {
+        title: 'Starting Facilitator…',
+        detail: 'Connecting tab audio, local microphone, and speaker observer',
+        step: 'Connecting',
+      };
+    }
+    if (recordingState === 'stopping' || finalizationStage === 'stopping_audio') {
+      return {
+        title: 'Stopping audio capture…',
+        detail: 'Finishing pending clips before generating your report',
+        step: 'Step 1 of 2',
+      };
+    }
+    if (recordingState === 'finalizing' || finalizationStage === 'generating_report') {
+      return {
+        title: 'Generating final report with Gemini…',
+        detail: 'Creating clean transcript, summary, action items & follow-up email',
+        step: 'Step 2 of 2',
+      };
+    }
+    return null;
+  }, [finalizationStage, isUploadingDemo, recordingState]);
 
   const effectiveIsOverlap = isLiveOverlap || effectiveActiveSpeakers.length > 1;
+
+  const effectiveMutedSpeakers = useMemo(() => {
+    const localKey = localSpeakerName.trim().toLowerCase();
+    const filtered = mutedSpeakers.filter((name) => {
+      const key = name.trim().toLowerCase();
+      if (!localUserMuted && (key === localKey || key === 'you')) {
+        return false;
+      }
+      return !effectiveActiveSpeakers.some((s) => s.trim().toLowerCase() === key);
+    });
+    if (localUserMuted) {
+      return mergeUniqueSpeakers(filtered, [localSpeakerName]);
+    }
+    return filtered;
+  }, [effectiveActiveSpeakers, localSpeakerName, localUserMuted, mutedSpeakers]);
 
   const allDetectedSpeakers = useMemo(() => {
     const transcriptSpeakers: string[] = [];
@@ -849,12 +1067,32 @@ export default function App(): ReactElement {
         </nav>
       </div>
 
+      {transitionStatus && (
+        <div className="status-transition-banner" role="status" aria-live="polite">
+          <div className="status-transition-top">
+            <span className="status-transition-title-wrap">
+              <span className="typing-dots typing-dots--sm" aria-hidden="true">
+                <span className="typing-dot" />
+                <span className="typing-dot" />
+                <span className="typing-dot" />
+              </span>
+              <span className="status-transition-title">{transitionStatus.title}</span>
+            </span>
+            <span className="status-transition-step">{transitionStatus.step}</span>
+          </div>
+          <p className="status-transition-detail">{transitionStatus.detail}</p>
+        </div>
+      )}
+
       <main className="panel-main">
         {activeTab === 'transcript' && (
           <TranscriptTab
             segments={segments}
             activeSpeakers={effectiveActiveSpeakers}
             detectedSpeakers={allDetectedSpeakers}
+            mutedSpeakers={effectiveMutedSpeakers}
+            speakerTalkTimeSec={speakerTalkTimeSec}
+            highlightedCitation={highlightedCitation}
             localSpeakerName={localSpeakerName}
             localUserMuted={localUserMuted}
             micMeter={micMeter}
@@ -863,6 +1101,7 @@ export default function App(): ReactElement {
             totalTokensUsed={totalTokensUsed}
             isLiveOverlap={effectiveIsOverlap}
             isRecording={recordingState === 'recording'}
+            isStoppingOrFinalizing={isStoppingOrFinalizing}
             isOnMeetTab={isOnMeetTab}
             micPermission={micPermission}
             onEnableMic={() => void handleEnableMicClick()}
@@ -899,6 +1138,9 @@ export default function App(): ReactElement {
             onToggleAgendaCovered={handleToggleAgendaCovered}
             onRefreshPulse={() => void handleRefreshPulse(false)}
             isRefreshingPulse={isRefreshingPulse}
+            isRecording={recordingState === 'recording'}
+            nextPulseInSec={nextPulseInSec}
+            lastPulseAtMs={lastPulseAtMs}
             canRefresh={Boolean(sessionId && segments.length > 0)}
             onCopyMarkdown={() => void handleCopyMarkdown()}
             onCopyFollowUpEmail={() => void handleCopyFollowUpEmail()}
@@ -912,6 +1154,7 @@ export default function App(): ReactElement {
           <AskMeetingTab
             messages={chatMessages}
             onAskQuestion={handleAskQuestion}
+            onSelectCitation={handleSelectCitation}
             isAsking={isAsking}
             hasTranscript={Boolean(sessionId && segments.length > 0)}
             isLocked={!hasStartedFacilitator}
@@ -937,11 +1180,15 @@ export default function App(): ReactElement {
             <>
               <MicIcon size={18} />
               <span>
-                {recordingState === 'finalizing'
-                  ? 'Finalizing…'
-                  : recordingState === 'starting'
-                    ? 'Starting…'
-                    : 'Start Facilitator'}
+                {isUploadingDemo
+                  ? 'Analyzing audio…'
+                  : recordingState === 'finalizing'
+                    ? 'Generating report…'
+                    : recordingState === 'stopping'
+                      ? 'Stopping capture…'
+                      : recordingState === 'starting'
+                        ? 'Starting…'
+                        : 'Start Facilitator'}
               </span>
             </>
           )}

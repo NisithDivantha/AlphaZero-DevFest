@@ -46,6 +46,14 @@ export function MicIcon(props: IconProps): ReactElement {
   );
 }
 
+export function MicOffIcon(props: IconProps): ReactElement {
+  return (
+    <SvgIcon {...props}>
+      <path d="M19 11a1 1 0 1 0-2 0c0 .9-.24 1.74-.66 2.47l1.48 1.48A6.94 6.94 0 0 0 19 11zM15 11.17V6a3 3 0 0 0-5.88-.84l5.88 5.88V11.17zM4.27 3L3 4.27l6 6V11a3 3 0 0 0 4.92 2.31l1.46 1.46A4.96 4.96 0 0 1 12 16a5 5 0 0 1-5-5 1 1 0 1 0-2 0 7 7 0 0 0 6 6.93V21H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.07c.9-.13 1.74-.43 2.5-.86l4.23 4.23L21 20.03 4.27 3z" />
+    </SvgIcon>
+  );
+}
+
 export function StopCircleIcon(props: IconProps): ReactElement {
   return (
     <SvgIcon {...props}>
@@ -210,6 +218,14 @@ export function LockIcon(props: IconProps): ReactElement {
   return (
     <SvgIcon {...props}>
       <path d="M18 8h-1V6a5 5 0 0 0-10 0v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zm-6 9a2 2 0 1 1 2-2 2 2 0 0 1-2 2zm3.1-9H8.9V6a3.1 3.1 0 0 1 6.2 0z" />
+    </SvgIcon>
+  );
+}
+
+export function LayoutSidebarIcon(props: IconProps): ReactElement {
+  return (
+    <SvgIcon {...props}>
+      <path d="M4 5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H4zm0 2h10v10H4V7zm12 0h4v3h-4V7zm0 5h4v5h-4v-5z" />
     </SvgIcon>
   );
 }

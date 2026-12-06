@@ -11,6 +11,7 @@ import type {
   BackgroundToOffscreenMessage,
   BackgroundToSidePanelMessage,
   ExtensionMessage,
+  FinalizationStage,
   InsightLanguage,
   RecordingState,
   RecordingStatusSnapshot,
@@ -23,6 +24,7 @@ const SESSION_STORAGE_KEY = 'facilitatorRecordingSession';
 
 interface StoredSessionState {
   state: RecordingState;
+  finalizationStage: FinalizationStage;
   sessionId: string | null;
   apiBaseUrl: string;
   targetTabId: number | null;
@@ -30,6 +32,7 @@ interface StoredSessionState {
   micEnabled: boolean;
   activeSpeakers: string[];
   detectedSpeakers: string[];
+  mutedSpeakers: string[];
   isOverlap: boolean;
   localUserName: string | null;
   localUserMuted: boolean;
@@ -40,6 +43,7 @@ interface StoredSessionState {
 
 const DEFAULT_SESSION_STATE: StoredSessionState = {
   state: 'idle',
+  finalizationStage: null,
   sessionId: null,
   apiBaseUrl: 'http://localhost:8000',
   targetTabId: null,
@@ -47,6 +51,7 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   micEnabled: false,
   activeSpeakers: [],
   detectedSpeakers: [],
+  mutedSpeakers: [],
   isOverlap: false,
   localUserName: null,
   localUserMuted: false,
@@ -144,6 +149,7 @@ interface ContentSpeakerSnapshotResponse {
   localUserName?: string;
   localUserMuted?: boolean;
   participants?: string[];
+  mutedSpeakers?: string[];
 }
 
 function isMeetUrl(url?: string): boolean {
@@ -231,6 +237,7 @@ async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean>
       });
       if (response?.ok) {
         const speakers = response.speakers ?? [];
+        const mutedSpeakers = response.mutedSpeakers ?? [];
         const detectedSpeakers = mergeSpeakerNames(
           response.participants,
           speakers,
@@ -239,6 +246,7 @@ async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean>
         await setSessionState({
           activeSpeakers: speakers,
           detectedSpeakers,
+          mutedSpeakers,
           isOverlap: Boolean(response.isOverlap),
           ...(response.localUserName ? { localUserName: response.localUserName } : {}),
           ...(response.localUserMuted !== undefined
@@ -252,15 +260,22 @@ async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean>
           localUserName: response.localUserName,
           localUserMuted: response.localUserMuted,
           participants: detectedSpeakers,
+          mutedSpeakers,
         });
       }
     } else {
-      await setSessionState({ activeSpeakers: [], detectedSpeakers: [], isOverlap: false });
+      await setSessionState({
+        activeSpeakers: [],
+        detectedSpeakers: [],
+        mutedSpeakers: [],
+        isOverlap: false,
+      });
       broadcastToSidePanel({
         type: 'ACTIVE_SPEAKERS_LIVE',
         speakers: [],
         isOverlap: false,
         participants: [],
+        mutedSpeakers: [],
       });
     }
   }
@@ -290,7 +305,7 @@ async function updateActionBadge(state: RecordingState): Promise<void> {
   if (state === 'recording') {
     await chrome.action.setBadgeText({ text: 'REC' });
     await chrome.action.setBadgeBackgroundColor({ color: '#D93025' });
-  } else if (state === 'finalizing' || state === 'starting') {
+  } else if (state === 'finalizing' || state === 'starting' || state === 'stopping') {
     await chrome.action.setBadgeText({ text: '...' });
     await chrome.action.setBadgeBackgroundColor({ color: '#0B57D0' });
   } else {
@@ -374,8 +389,16 @@ async function handleStartRecording(
     };
   }
 
-  await setSessionState({ state: 'starting' });
+  await setSessionState({ state: 'starting', finalizationStage: null });
   await updateActionBadge('starting');
+  broadcastToSidePanel({
+    type: 'RECORDING_STATE_CHANGED',
+    state: 'starting',
+    finalizationStage: null,
+    sessionId,
+    startedAtMs: null,
+    micEnabled: false,
+  });
 
   try {
     const activeTab = await queryFocusedActiveTab();
@@ -408,13 +431,22 @@ async function handleStartRecording(
     await ensureOffscreenDocument();
 
     const startedAtMs = Date.now();
+    // Query a fresh speaker/mute snapshot right before starting capture so initial mute state is never stale
+    const freshSnapshot = await sendToMeetTab<ContentSpeakerSnapshotResponse>(activeTab.id, {
+      type: 'CONTENT_REQUEST_SPEAKER_SNAPSHOT',
+    });
+    const initialLocalUserMuted =
+      freshSnapshot?.localUserMuted ?? (await getSessionState()).localUserMuted;
+
     await setSessionState({
       state: 'recording',
+      finalizationStage: null,
       sessionId,
       apiBaseUrl,
       targetTabId: activeTab.id,
       startedAtMs,
       micEnabled: true,
+      localUserMuted: initialLocalUserMuted,
       activeSpeakers: [],
       detectedSpeakers: [],
       isOverlap: false,
@@ -437,7 +469,7 @@ async function handleStartRecording(
       apiBaseUrl,
       localSpeakerName,
       startedAtMs,
-      localUserMuted: current.localUserMuted,
+      localUserMuted: initialLocalUserMuted,
     };
     await chrome.runtime.sendMessage(offscreenMsg);
 
@@ -445,6 +477,7 @@ async function handleStartRecording(
     broadcastToSidePanel({
       type: 'RECORDING_STATE_CHANGED',
       state: 'recording',
+      finalizationStage: null,
       sessionId,
       startedAtMs,
       micEnabled: true,
@@ -457,6 +490,7 @@ async function handleStartRecording(
     await closeOffscreenDocumentIfOpen();
     await setSessionState({
       state: 'idle',
+      finalizationStage: null,
       sessionId: null,
       targetTabId: null,
       startedAtMs: null,
@@ -469,6 +503,7 @@ async function handleStartRecording(
     broadcastToSidePanel({
       type: 'RECORDING_STATE_CHANGED',
       state: 'idle',
+      finalizationStage: null,
       sessionId: null,
       startedAtMs: null,
       micEnabled: false,
@@ -491,11 +526,12 @@ async function handleStopRecording(
     return { ok: true };
   }
 
-  await setSessionState({ state: 'finalizing' });
-  await updateActionBadge('finalizing');
+  await setSessionState({ state: 'stopping', finalizationStage: 'stopping_audio' });
+  await updateActionBadge('stopping');
   broadcastToSidePanel({
     type: 'RECORDING_STATE_CHANGED',
-    state: 'finalizing',
+    state: 'stopping',
+    finalizationStage: 'stopping_audio',
     sessionId: current.sessionId,
     startedAtMs: current.startedAtMs,
     micEnabled: current.micEnabled,
@@ -531,17 +567,20 @@ async function resetToIdle(): Promise<void> {
   await closeOffscreenDocumentIfOpen();
   await setSessionState({
     state: 'idle',
+    finalizationStage: null,
     sessionId: null,
     targetTabId: null,
     startedAtMs: null,
     micEnabled: false,
     activeSpeakers: [],
     isOverlap: false,
+    inFlightClips: 0,
   });
   await updateActionBadge('idle');
   broadcastToSidePanel({
     type: 'RECORDING_STATE_CHANGED',
     state: 'idle',
+    finalizationStage: null,
     sessionId: null,
     startedAtMs: null,
     micEnabled: false,
@@ -616,11 +655,13 @@ chrome.runtime.onMessage.addListener(
           const current = await getSessionState();
           const snapshot: RecordingStatusSnapshot = {
             state: current.state,
+            finalizationStage: current.finalizationStage,
             sessionId: current.sessionId,
             startedAtMs: current.startedAtMs,
             micEnabled: current.micEnabled,
             activeSpeakers: current.activeSpeakers,
             detectedSpeakers: current.detectedSpeakers,
+            mutedSpeakers: current.mutedSpeakers,
             isOverlap: current.isOverlap,
             localUserName: current.localUserName,
             localUserMuted: current.localUserMuted,
@@ -684,9 +725,11 @@ chrome.runtime.onMessage.addListener(
                   message.localUserName ? [message.localUserName] : [],
                 );
 
+          const mutedSpeakers = message.mutedSpeakers ?? current.mutedSpeakers;
           await setSessionState({
             activeSpeakers: message.speakers,
             detectedSpeakers,
+            mutedSpeakers,
             isOverlap: message.isOverlap,
             ...(message.localUserName ? { localUserName: message.localUserName } : {}),
             ...(message.localUserMuted !== undefined
@@ -694,11 +737,10 @@ chrome.runtime.onMessage.addListener(
               : {}),
           });
 
-          // Sync Google Meet mute state to the offscreen local microphone recorder
+          // Always keep offscreen local microphone mute gate synced with Google Meet mute state
           if (
             current.state === 'recording' &&
             message.localUserMuted !== undefined &&
-            message.localUserMuted !== current.localUserMuted &&
             (await hasOffscreenDocument())
           ) {
             const muteMsg: BackgroundToOffscreenMessage = {
@@ -716,6 +758,7 @@ chrome.runtime.onMessage.addListener(
             localUserName: message.localUserName,
             localUserMuted: message.localUserMuted,
             participants: detectedSpeakers,
+            mutedSpeakers,
           });
         })();
         return;
@@ -729,6 +772,12 @@ chrome.runtime.onMessage.addListener(
       case 'OFFSCREEN_CAPTURE_READY': {
         void (async () => {
           const next = await setSessionState({ micEnabled: message.micEnabled });
+          // Re-assert latest Google Meet mute state once offscreen capture finishes initializing
+          const muteMsg: BackgroundToOffscreenMessage = {
+            type: 'OFFSCREEN_SET_LOCAL_MIC_MUTED',
+            muted: next.localUserMuted,
+          };
+          void chrome.runtime.sendMessage(muteMsg).catch(() => {});
           broadcastToSidePanel({
             type: 'RECORDING_STATE_CHANGED',
             state: next.state,
@@ -764,6 +813,32 @@ chrome.runtime.onMessage.addListener(
             clipsSent: message.clipsSent,
             inFlightClips: message.inFlightClips,
             totalTokensUsed: message.totalTokensUsed,
+          });
+        })();
+        return;
+      }
+
+      case 'FINALIZATION_PROGRESS': {
+        void (async () => {
+          const nextState: RecordingState =
+            message.stage === 'generating_report' ? 'finalizing' : 'stopping';
+          const next = await setSessionState({
+            state: nextState,
+            finalizationStage: message.stage,
+          });
+          await updateActionBadge(nextState);
+          broadcastToSidePanel({
+            type: 'RECORDING_STATE_CHANGED',
+            state: next.state,
+            finalizationStage: next.finalizationStage,
+            sessionId: next.sessionId,
+            startedAtMs: next.startedAtMs,
+            micEnabled: next.micEnabled,
+          });
+          broadcastToSidePanel({
+            type: 'FINALIZATION_PROGRESS',
+            sessionId: message.sessionId,
+            stage: message.stage,
           });
         })();
         return;

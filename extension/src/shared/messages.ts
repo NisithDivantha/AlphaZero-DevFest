@@ -14,6 +14,8 @@ export type RecordingState =
   | 'stopping'
   | 'finalizing';
 
+export type FinalizationStage = 'stopping_audio' | 'generating_report' | null;
+
 export interface SpeakerInterval {
   start_sec: number;
   end_sec: number;
@@ -86,11 +88,13 @@ export interface SessionCreateResponse {
 
 export interface RecordingStatusSnapshot {
   state: RecordingState;
+  finalizationStage?: FinalizationStage;
   sessionId: string | null;
   startedAtMs: number | null;
   micEnabled: boolean;
   activeSpeakers: string[];
   detectedSpeakers: string[];
+  mutedSpeakers?: string[];
   isOverlap: boolean;
   localUserName: string | null;
   localUserMuted?: boolean;
@@ -171,6 +175,7 @@ export type ContentToBackgroundMessage =
       localUserName?: string;
       localUserMuted?: boolean;
       participants?: string[];
+      mutedSpeakers?: string[];
     };
 
 export type OffscreenToBackgroundMessage =
@@ -192,6 +197,11 @@ export type OffscreenToBackgroundMessage =
       clipsSent: number;
       inFlightClips: number;
       totalTokensUsed: number;
+    }
+  | {
+      type: 'FINALIZATION_PROGRESS';
+      sessionId: string;
+      stage: Exclude<FinalizationStage, null>;
     }
   | {
       type: 'FINALIZATION_COMPLETE';
@@ -221,6 +231,7 @@ export type BackgroundToSidePanelMessage =
   | {
       type: 'RECORDING_STATE_CHANGED';
       state: RecordingState;
+      finalizationStage?: FinalizationStage;
       sessionId: string | null;
       startedAtMs: number | null;
       micEnabled: boolean;
@@ -246,6 +257,12 @@ export type BackgroundToSidePanelMessage =
       localUserName?: string;
       localUserMuted?: boolean;
       participants?: string[];
+      mutedSpeakers?: string[];
+    }
+  | {
+      type: 'FINALIZATION_PROGRESS';
+      sessionId: string;
+      stage: Exclude<FinalizationStage, null>;
     }
   | {
       type: 'FINALIZATION_COMPLETE';
