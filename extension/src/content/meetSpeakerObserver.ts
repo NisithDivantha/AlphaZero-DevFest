@@ -69,6 +69,16 @@ interface DetectedTile {
   isSelf: boolean;
 }
 
+function parseMatrixScale(transform: string): number | null {
+  if (!transform || transform === 'none') return null;
+  const match = transform.match(/^matrix\(\s*([-\d.eE]+)\s*,\s*([-\d.eE]+)/);
+  if (!match) return null;
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.hypot(a, b);
+}
+
 /**
  * Returns true if the CSS color string contains a visibly chromatic non-red accent
  * (Meet's active-speaker highlight uses Google Blue or Teal/Cyan depending on theme/PiP).
@@ -721,7 +731,20 @@ class MeetSpeakerObserver {
   }
 
   private hasVisibleMuteBadge(tileEl: HTMLElement): boolean {
-    // Explicit semantic mute indicators inside tile
+    const view = tileEl.ownerDocument.defaultView ?? window;
+
+    // 1. Google Meet's tile mute badge (.JHK7jb.FTMc0c hides .IisKdb and shows the muted icon)
+    const meetMutedBadges = tileEl.querySelectorAll<HTMLElement>('.JHK7jb.FTMc0c');
+    for (const badge of meetMutedBadges) {
+      const style = view.getComputedStyle(badge);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const rect = badge.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        return true;
+      }
+    }
+
+    // 2. Explicit semantic mute indicators inside tile
     const mutedIndicator = tileEl.querySelector<HTMLElement>(
       '[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="is muted" i], [aria-label*="mic is off" i]',
     );
@@ -732,17 +755,16 @@ class MeetSpeakerObserver {
       }
     }
 
-    // Material Symbols / Google Symbols `mic_off` ligature inside tile
+    // 3. Material Symbols / Google Symbols `mic_off` ligature inside tile
     const iconCandidates = tileEl.querySelectorAll<HTMLElement>('i, span');
     for (const el of iconCandidates) {
       if (el.children.length > 0) continue;
-      const text = el.textContent?.trim();
-      if (text !== 'mic_off' && text !== 'mic_none') continue;
-      if (text === 'mic_off') {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          return true;
-        }
+      if (el.textContent?.trim() !== 'mic_off') continue;
+      const style = view.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        return true;
       }
     }
 
@@ -770,101 +792,87 @@ class MeetSpeakerObserver {
       return true;
     }
 
-    // 2. Google Meet 3-bar sound equalizer (sprite-sheet bars animated via background-position-x / animation-name)
-    //    Meet keeps the 3 bar divs at fixed 1em height and shifts background-position-x away from 0 when speaking.
-    const equalizerCandidates = new Set<HTMLElement>();
-    tileEl.querySelectorAll<HTMLElement>('[jsname="QgSmzd"], .IisKdb').forEach((el) => {
-      equalizerCandidates.add(el);
-    });
-    tileEl.querySelectorAll<HTMLElement>('[jscontroller], [role="img"], div').forEach((el) => {
-      if (el.children.length === 3) {
-        equalizerCandidates.add(el);
-      }
-    });
+    // 2. Google Meet sound-level controllers ([jsname="QgSmzd"] on both .IisKdb 3-bar equalizer and .DYfzY avatar halo)
+    //    Meet updates the exact same level state on both elements even when one is hidden in avatar/video mode:
+    //    - Silent: class `gjg47c` (bars at background-position-x: 0, avatar ::after at scale(0.5))
+    //    - Speaking levels 1..5: background-position-x shifted away from 0 (-0.3125em..-2.5em) and/or ::after scale 0.575..0.875
+    const soundControllers = tileEl.querySelectorAll<HTMLElement>('[jsname="QgSmzd"], .IisKdb');
+    for (const node of soundControllers) {
+      if (node.closest('button, [role="button"], [role="menu"]')) continue;
+      if (node.classList.contains('gjg47c')) continue;
 
-    for (const container of equalizerCandidates) {
+      // 2a. 3-bar sprite equalizer (.IisKdb)
+      if (node.children.length === 3 && (node.textContent?.trim().length ?? 0) === 0) {
+        for (const child of Array.from(node.children)) {
+          const el = child as HTMLElement;
+          const style = view.getComputedStyle(el);
+          const bgPosX = parseFloat(style.backgroundPositionX);
+          const hasSpriteShift = Number.isFinite(bgPosX) && Math.abs(bgPosX) >= 0.1;
+          const hasCssAnim = Boolean(style.animationName && style.animationName !== 'none');
+          const scale = parseMatrixScale(style.transform);
+          const hasScale = scale !== null && Math.abs(scale - 1) >= 0.08;
+          if (hasSpriteShift || hasCssAnim || hasScale) {
+            return true;
+          }
+        }
+      }
+
+      // 2b. Avatar speaking halo (.DYfzY::after — note .DYfzY itself is an empty div whose visual halo is on ::after)
+      if (node.children.length === 0) {
+        const afterStyle = view.getComputedStyle(node, '::after');
+        const scale = parseMatrixScale(afterStyle.transform);
+        if (scale !== null && scale > 0.53 && scale <= 1.2) {
+          return true;
+        }
+      }
+    }
+
+    // 3. Google Meet active-speaker avatar ring (.eXUaib.BlxGDf)
+    if (tileEl.querySelector('.eXUaib.BlxGDf')) {
+      return true;
+    }
+
+    // 4. Generic fallback for animated 3-bar sound equalizers in PiP or alternative Meet layouts
+    const barContainers = tileEl.querySelectorAll<HTMLElement>('[jscontroller], [role="img"], div');
+    for (const container of barContainers) {
       if (container.children.length !== 3) continue;
+      if (container.matches('[jsname="QgSmzd"], .IisKdb')) continue;
       if (container.closest('button, [role="button"], [role="menu"]')) continue;
       if (container.querySelector('button, svg, img')) continue;
       if ((container.textContent?.trim().length ?? 0) > 0) continue;
-
-      const containerStyle = view.getComputedStyle(container);
-      if (
-        containerStyle.display === 'none' ||
-        containerStyle.visibility === 'hidden' ||
-        parseFloat(containerStyle.opacity) === 0
-      ) {
-        continue;
-      }
 
       const rect = container.getBoundingClientRect();
       if (rect.width < 8 || rect.width > 52 || rect.height < 8 || rect.height > 52) continue;
 
       let validBarCount = 0;
-      let spriteActive = false;
-      let heightOrScaleActive = false;
       const heights: number[] = [];
+      let scaleActive = false;
 
       for (const child of Array.from(container.children)) {
         const el = child as HTMLElement;
         const cRect = el.getBoundingClientRect();
-        // Genuine Meet equalizer bars are thin vertical strips (1.5px..9px wide)
         if (cRect.width < 1.5 || cRect.width > 9 || cRect.height < 1.5 || cRect.height > 32) {
           break;
         }
         validBarCount += 1;
         heights.push(cRect.height);
-
         const style = view.getComputedStyle(el);
-        const bgPosX = parseFloat(style.backgroundPositionX);
-        const hasSpriteShift = Number.isFinite(bgPosX) && Math.abs(bgPosX) >= 1;
-        const hasCssAnim = Boolean(style.animationName && style.animationName !== 'none');
-        const hasScaleTransform =
-          style.transform !== 'none' && style.transform !== 'matrix(1, 0, 0, 1, 0, 0)';
-
-        if (hasSpriteShift || hasCssAnim) {
-          spriteActive = true;
-        }
-        if (hasScaleTransform) {
-          heightOrScaleActive = true;
+        const scale = parseMatrixScale(style.transform);
+        if (scale !== null && Math.abs(scale - 1) >= 0.08) {
+          scaleActive = true;
         }
       }
 
       if (validBarCount === 3) {
-        if (spriteActive || heightOrScaleActive) {
-          return true;
-        }
         const maxH = Math.max(...heights);
         const minH = Math.min(...heights);
-        if (maxH >= 8 && maxH - minH >= 2.5) {
+        if (scaleActive || (maxH >= 8 && maxH - minH >= 2.5)) {
           return true;
         }
       }
     }
 
-    // 3. Google Meet speaking tile class (`kssMZb`) and animated avatar speaking ring (`DYfzY` ::after scale)
-    const activeWrapper = tileEl.querySelector<HTMLElement>('.kssMZb');
-    if (activeWrapper) {
-      const wStyle = view.getComputedStyle(activeWrapper);
-      if (wStyle.display !== 'none' && wStyle.visibility !== 'hidden') {
-        return true;
-      }
-    }
-
-    const avatarPulseNodes = tileEl.querySelectorAll<HTMLElement>('[jsname="QgSmzd"]');
-    for (const node of avatarPulseNodes) {
-      if (node.children.length !== 0) continue;
-      const afterStyle = view.getComputedStyle(node, '::after');
-      if (
-        afterStyle.transform &&
-        afterStyle.transform !== 'none' &&
-        afterStyle.transform !== 'matrix(1, 0, 0, 1, 0, 0)'
-      ) {
-        return true;
-      }
-    }
-
-    // 4. Google Meet active-speaker outline / border / box-shadow highlight ring
+    // 5. Google Meet active-speaker outline / border / box-shadow highlight ring
     //    (Never treat static dark-teal camera-off avatar backgrounds as speaking!)
     const ringCandidates: HTMLElement[] = [
       tileEl,
