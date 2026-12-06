@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
 import type { AskCitation } from '../../shared/messages';
-import { ChatIcon, SendIcon } from './Icons';
+import { ChatIcon, LockIcon, SendIcon } from './Icons';
 
 export interface ChatMessage {
   id: string;
@@ -15,6 +15,7 @@ interface AskMeetingTabProps {
   onAskQuestion: (question: string) => Promise<void>;
   isAsking: boolean;
   hasTranscript: boolean;
+  isLocked: boolean;
 }
 
 const QUICK_PROMPTS = [
@@ -36,6 +37,7 @@ export function AskMeetingTab({
   onAskQuestion,
   isAsking,
   hasTranscript,
+  isLocked,
 }: AskMeetingTabProps): ReactElement {
   const [input, setInput] = useState('');
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -55,6 +57,25 @@ export function AskMeetingTab({
     event.preventDefault();
     void submitQuestion(input);
   };
+
+  if (isLocked) {
+    return (
+      <div className="tab-panel" role="tabpanel" aria-label="Ask meeting">
+        <div className="scroll-content scroll-content--centered">
+          <div className="empty-state">
+            <span className="empty-state-icon" aria-hidden="true">
+              <LockIcon size={20} />
+            </span>
+            <h2 className="empty-state-title">Start Facilitator to Ask</h2>
+            <p className="empty-state-desc">
+              Start Facilitator below to ask questions about this meeting in English, සිංහල, or
+              Singlish.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="tab-panel" role="tabpanel" aria-label="Ask meeting">

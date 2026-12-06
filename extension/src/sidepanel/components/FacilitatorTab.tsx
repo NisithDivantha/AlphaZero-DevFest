@@ -6,6 +6,7 @@ import {
   CopyIcon,
   DownloadIcon,
   HelpOutlineIcon,
+  LockIcon,
   MailIcon,
   RefreshIcon,
   SparklesIcon,
@@ -23,6 +24,7 @@ interface FacilitatorTabProps {
   onCopyFollowUpEmail: () => void;
   onDownloadMarkdown: () => void;
   hasExportableContent: boolean;
+  isLocked: boolean;
 }
 
 export function FacilitatorTab({
@@ -37,9 +39,29 @@ export function FacilitatorTab({
   onCopyFollowUpEmail,
   onDownloadMarkdown,
   hasExportableContent,
+  isLocked,
 }: FacilitatorTabProps): ReactElement {
   const effectiveAgenda =
     pulse && pulse.agenda_updates.length > 0 ? pulse.agenda_updates : agendaItems;
+
+  if (isLocked) {
+    return (
+      <div className="tab-panel" role="tabpanel" aria-label="Facilitator insights">
+        <div className="scroll-content scroll-content--centered">
+          <div className="empty-state">
+            <span className="empty-state-icon" aria-hidden="true">
+              <LockIcon size={20} />
+            </span>
+            <h2 className="empty-state-title">Start Facilitator to Unlock</h2>
+            <p className="empty-state-desc">
+              Agenda tracking, decisions, and action items become available once Facilitator has
+              started.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="tab-panel" role="tabpanel" aria-label="Facilitator insights">

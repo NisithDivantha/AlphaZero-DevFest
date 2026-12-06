@@ -264,6 +264,10 @@
   color: var(--md-sys-color-on-surface);
 }
 
+.m3-tab--locked:not(.m3-tab--active) {
+  opacity: 0.72;
+}
+
 .m3-tab--active {
   background-color: var(--md-sys-color-surface-container-highest);
   color: var(--md-sys-color-on-surface);
@@ -455,6 +459,66 @@
   line-height: var(--md-sys-typescale-headline-md-line-height);
   font-weight: 700;
   letter-spacing: -0.025em;
+}
+
+.onboarding-desc {
+  margin: 0;
+  font-size: var(--md-sys-typescale-body-medium-size);
+  line-height: var(--md-sys-typescale-body-medium-line-height);
+  font-weight: 400;
+  color: var(--md-sys-color-on-surface-variant);
+  max-width: 300px;
+}
+
+.onboarding-action-btn,
+.onboarding-edit-btn {
+  align-self: center;
+}
+
+.onboarding-card--setup {
+  gap: 14px;
+}
+
+.setup-guide-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.setup-guide-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-guide-title {
+  margin: 0;
+  font-size: var(--md-sys-typescale-title-large-size);
+  line-height: var(--md-sys-typescale-title-large-line-height);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.setup-guide-desc {
+  margin: 0;
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: var(--md-sys-typescale-body-small-line-height);
+  font-weight: 400;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.setup-guide-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.setup-guide-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
 }
 
 .checklist-stack {

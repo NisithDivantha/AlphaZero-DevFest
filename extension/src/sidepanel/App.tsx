@@ -33,6 +33,7 @@ import { FacilitatorTab } from './components/FacilitatorTab';
 import {
   ChatIcon,
   ChecklistIcon,
+  LockIcon,
   MicIcon,
   StopCircleIcon,
   TranscriptIcon,
@@ -731,6 +732,8 @@ export default function App(): ReactElement {
     isUploadingDemo;
 
   const hasExportableContent = Boolean(finalReport || pulse || segments.length > 0);
+  const hasStartedFacilitator =
+    recordingState !== 'idle' || Boolean(sessionId) || isUploadingDemo;
 
   const allDetectedSpeakers = useMemo(() => {
     const transcriptSpeakers: string[] = [];
@@ -773,10 +776,12 @@ export default function App(): ReactElement {
             type="button"
             role="tab"
             aria-selected={activeTab === 'facilitator'}
-            className={`m3-tab${activeTab === 'facilitator' ? ' m3-tab--active' : ''}`}
+            className={`m3-tab${activeTab === 'facilitator' ? ' m3-tab--active' : ''}${
+              !hasStartedFacilitator ? ' m3-tab--locked' : ''
+            }`}
             onClick={() => setActiveTab('facilitator')}
           >
-            <ChecklistIcon size={15} />
+            {hasStartedFacilitator ? <ChecklistIcon size={15} /> : <LockIcon size={13} />}
             <span>Facilitator</span>
             {pulse && pulse.action_items.length > 0 && (
               <span className="tab-badge">{pulse.action_items.length}</span>
@@ -787,10 +792,12 @@ export default function App(): ReactElement {
             type="button"
             role="tab"
             aria-selected={activeTab === 'ask'}
-            className={`m3-tab${activeTab === 'ask' ? ' m3-tab--active' : ''}`}
+            className={`m3-tab${activeTab === 'ask' ? ' m3-tab--active' : ''}${
+              !hasStartedFacilitator ? ' m3-tab--locked' : ''
+            }`}
             onClick={() => setActiveTab('ask')}
           >
-            <ChatIcon size={15} />
+            {hasStartedFacilitator ? <ChatIcon size={15} /> : <LockIcon size={13} />}
             <span>Ask Meeting</span>
           </button>
         </nav>
@@ -808,7 +815,6 @@ export default function App(): ReactElement {
             isOnMeetTab={isOnMeetTab}
             micPermission={micPermission}
             onEnableMic={() => void handleEnableMicClick()}
-            onTriggerDemoUpload={() => fileInputRef.current?.click()}
             isUploadingDemo={isUploadingDemo}
             meetingTitle={meetingTitle}
             onChangeTitle={(next) => {
@@ -843,6 +849,7 @@ export default function App(): ReactElement {
             onCopyFollowUpEmail={() => void handleCopyFollowUpEmail()}
             onDownloadMarkdown={handleDownloadMarkdown}
             hasExportableContent={hasExportableContent}
+            isLocked={!hasStartedFacilitator}
           />
         )}
 
@@ -852,6 +859,7 @@ export default function App(): ReactElement {
             onAskQuestion={handleAskQuestion}
             isAsking={isAsking}
             hasTranscript={Boolean(sessionId && segments.length > 0)}
+            isLocked={!hasStartedFacilitator}
           />
         )}
       </main>

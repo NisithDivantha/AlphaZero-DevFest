@@ -1,7 +1,7 @@
-import { useEffect, useRef, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
 import facilitatorLogoUrl from '../../assets/facilitator-logo.svg';
 import type { TranscriptSegment } from '../../shared/messages';
-import { CheckCircleIcon, OverlapIcon, UploadAudioIcon } from './Icons';
+import { AddIcon, CloseIcon, MicIcon, OverlapIcon, TuneIcon } from './Icons';
 import { SetupDrawer } from './SetupDrawer';
 
 interface TranscriptTabProps {
@@ -14,7 +14,6 @@ interface TranscriptTabProps {
   isOnMeetTab: boolean;
   micPermission: 'granted' | 'prompt' | 'denied';
   onEnableMic: () => void;
-  onTriggerDemoUpload: () => void;
   isUploadingDemo: boolean;
   meetingTitle: string;
   onChangeTitle: (next: string) => void;
@@ -49,7 +48,6 @@ export function TranscriptTab({
   isOnMeetTab,
   micPermission,
   onEnableMic,
-  onTriggerDemoUpload,
   isUploadingDemo,
   meetingTitle,
   onChangeTitle,
@@ -60,6 +58,8 @@ export function TranscriptTab({
   onChangeKeywordsInput,
 }: TranscriptTabProps): ReactElement {
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [setupDone, setSetupDone] = useState(false);
+  const [draftTopic, setDraftTopic] = useState('');
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -71,6 +71,30 @@ export function TranscriptTab({
     isOnMeetTab || isRecording || activeSpeakers.length > 0 || detectedSpeakers.length > 0;
   const showSpeakingNowRow = isOnMeetTab || isRecording || activeSpeakers.length > 0;
   const activeSpeakerKeys = new Set(activeSpeakers.map((name) => name.toLowerCase()));
+
+  const keywordCount = keywordsInput
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean).length;
+  const hasCustomSetup =
+    agendaTopics.length > 0 ||
+    keywordCount > 0 ||
+    (meetingTitle.trim().length > 0 && meetingTitle.trim() !== 'Google Meet Session');
+
+  const setupSummaryParts: string[] = [];
+  if (meetingTitle.trim() && meetingTitle.trim() !== 'Google Meet Session') {
+    setupSummaryParts.push(meetingTitle.trim());
+  }
+  if (agendaTopics.length > 0) setupSummaryParts.push(`${agendaTopics.length} agenda`);
+  if (keywordCount > 0) setupSummaryParts.push(`${keywordCount} keywords`);
+
+  const handleAddTopic = (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = draftTopic.trim();
+    if (!trimmed) return;
+    onAddAgendaTopic(trimmed);
+    setDraftTopic('');
+  };
 
   return (
     <div className="tab-panel" role="tabpanel" aria-label="Transcript">
@@ -169,74 +193,162 @@ export function TranscriptTab({
         )}
 
         {showOnboarding ? (
-          <section className="onboarding-card" aria-label="Session setup checklist">
-            <div className="onboarding-hero">
-              <span className="onboarding-logo-halo" aria-hidden="true">
-                <img src={facilitatorLogoUrl} alt="" width={38} height={38} />
-              </span>
-              <h2 className="onboarding-title">Ready to Facilitate</h2>
-            </div>
-
-            <div className="checklist-stack">
-              {/* Step 1: Microphone */}
-              <div
-                className={`checklist-row${
-                  micGranted ? ' checklist-row--done' : ' checklist-row--attention'
-                }`}
-              >
-                <span
-                  className={`step-badge${micGranted ? ' step-badge--done' : ' step-badge--amber'}`}
-                  aria-hidden="true"
-                >
-                  {micGranted ? <CheckCircleIcon size={14} /> : '1'}
+          !micGranted ? (
+            /* Step 1: Microphone Permission Required */
+            <section className="onboarding-card" aria-label="Microphone permission">
+              <div className="onboarding-hero">
+                <span className="onboarding-logo-halo" aria-hidden="true">
+                  <img src={facilitatorLogoUrl} alt="" width={36} height={36} />
                 </span>
-                <span className="checklist-title">Microphone</span>
-                {micGranted ? (
-                  <span className="checklist-state-text checklist-state-text--done">Ready</span>
-                ) : (
+                <h2 className="onboarding-title">Microphone Access Required</h2>
+                <p className="onboarding-desc">
+                  Allow microphone access once so your voice is captured separately from Google Meet
+                  audio.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="m3-btn m3-btn--tonal onboarding-action-btn"
+                onClick={onEnableMic}
+              >
+                <MicIcon size={16} />
+                <span>Enable Microphone</span>
+              </button>
+            </section>
+          ) : !setupDone ? (
+            /* Step 2: Guided Optional Meeting Setup */
+            <section className="onboarding-card onboarding-card--setup" aria-label="Meeting setup">
+              <div className="setup-guide-header">
+                <div className="setup-guide-title-row">
+                  <span className="setup-icon-wrap" aria-hidden="true">
+                    <TuneIcon size={17} />
+                  </span>
+                  <h2 className="setup-guide-title">Meeting Setup</h2>
+                </div>
+                <p className="setup-guide-desc">
+                  Add a title, agenda topics, or keywords to guide the facilitator — or skip if you
+                  want to start right away.
+                </p>
+              </div>
+
+              <div className="setup-guide-fields">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="onboarding-title-input">
+                    Title
+                  </label>
+                  <input
+                    id="onboarding-title-input"
+                    type="text"
+                    className="m3-input"
+                    placeholder="DevFest Sprint Sync"
+                    value={meetingTitle}
+                    disabled={isUploadingDemo}
+                    onChange={(e) => onChangeTitle(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="onboarding-agenda-input">
+                    Agenda
+                  </label>
+                  <form className="agenda-input-row" onSubmit={handleAddTopic}>
+                    <input
+                      id="onboarding-agenda-input"
+                      type="text"
+                      className="m3-input"
+                      placeholder="Add agenda item"
+                      value={draftTopic}
+                      disabled={isUploadingDemo}
+                      onChange={(e) => setDraftTopic(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="m3-btn m3-btn--tonal m3-btn--compact m3-btn--icon-only"
+                      disabled={isUploadingDemo || !draftTopic.trim()}
+                      aria-label="Add agenda topic"
+                    >
+                      <AddIcon size={17} />
+                    </button>
+                  </form>
+
+                  {agendaTopics.length > 0 && (
+                    <div className="agenda-chip-list">
+                      {agendaTopics.map((topic, index) => (
+                        <span key={`${topic}-${index}`} className="m3-input-chip">
+                          <span className="m3-input-chip-text">{topic}</span>
+                          <button
+                            type="button"
+                            className="m3-chip-remove"
+                            onClick={() => onRemoveAgendaTopic(index)}
+                            aria-label={`Remove agenda item ${topic}`}
+                          >
+                            <CloseIcon size={14} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="onboarding-keywords-input">
+                    Keywords
+                  </label>
+                  <input
+                    id="onboarding-keywords-input"
+                    type="text"
+                    className="m3-input"
+                    placeholder="Kavindi, Cloud Run, FastAPI"
+                    value={keywordsInput}
+                    disabled={isUploadingDemo}
+                    onChange={(e) => onChangeKeywordsInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="setup-guide-footer">
+                <button
+                  type="button"
+                  className="m3-btn m3-btn--outlined m3-btn--compact"
+                  onClick={() => setSetupDone(true)}
+                >
+                  Skip
+                </button>
+                {hasCustomSetup && (
                   <button
                     type="button"
-                    className="m3-btn m3-btn--glass-accent m3-btn--compact"
-                    onClick={onEnableMic}
+                    className="m3-btn m3-btn--tonal m3-btn--compact"
+                    onClick={() => setSetupDone(true)}
                   >
-                    Enable Mic
+                    Done
                   </button>
                 )}
               </div>
-
-              {/* Step 2: Expandable Meeting Setup */}
-              <SetupDrawer
-                variant="embedded"
-                stepNumber={2}
-                title={meetingTitle}
-                onChangeTitle={onChangeTitle}
-                agendaTopics={agendaTopics}
-                onAddAgendaTopic={onAddAgendaTopic}
-                onRemoveAgendaTopic={onRemoveAgendaTopic}
-                keywordsInput={keywordsInput}
-                onChangeKeywordsInput={onChangeKeywordsInput}
-                disabled={isUploadingDemo}
-              />
-
-              {/* Step 3: Demo Audio */}
-              <div className="checklist-row">
-                <span className="step-badge" aria-hidden="true">
-                  3
+            </section>
+          ) : (
+            /* Step 3: Ready to Facilitate */
+            <section className="onboarding-card" aria-label="Ready to facilitate">
+              <div className="onboarding-hero">
+                <span className="onboarding-logo-halo" aria-hidden="true">
+                  <img src={facilitatorLogoUrl} alt="" width={36} height={36} />
                 </span>
-                <span className="checklist-title">Demo Audio</span>
-                <button
-                  type="button"
-                  className="m3-btn m3-btn--tonal m3-btn--compact"
-                  onClick={onTriggerDemoUpload}
-                  disabled={isUploadingDemo}
-                  title="Upload a .mp3, .webm, or .wav recording"
-                >
-                  <UploadAudioIcon size={15} />
-                  <span>{isUploadingDemo ? 'Uploading…' : 'Upload'}</span>
-                </button>
+                <h2 className="onboarding-title">Ready to Facilitate</h2>
+                <p className="onboarding-desc">
+                  {setupSummaryParts.length > 0
+                    ? setupSummaryParts.join(' · ')
+                    : 'Click Start Facilitator below when you are ready.'}
+                </p>
               </div>
-            </div>
-          </section>
+              <button
+                type="button"
+                className="m3-btn m3-btn--outlined m3-btn--compact onboarding-edit-btn"
+                onClick={() => setSetupDone(false)}
+              >
+                <TuneIcon size={15} />
+                <span>Edit Setup</span>
+              </button>
+            </section>
+          )
         ) : segments.length === 0 ? (
           <div className="empty-state">
             <span className="empty-state-logo" aria-hidden="true">
