@@ -40,6 +40,32 @@ function selectSupportedMimeType(): string {
   return 'audio/webm';
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(label)), timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        window.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function tryResumeAudioContext(ctx: AudioContext, timeoutMs = 800): Promise<boolean> {
+  if (ctx.state === 'running') return true;
+  try {
+    await withTimeout(ctx.resume(), timeoutMs, 'AudioContext resume timed out');
+  } catch {
+    // Ignore timeout/autoplay suspension; caller checks ctx.state
+  }
+  return (ctx.state as AudioContextState) === 'running';
+}
+
 function sendToBackground(message: OffscreenToBackgroundMessage): void {
   void chrome.runtime.sendMessage(message).catch(() => {
     // Service worker may momentarily restart; ignore
@@ -424,9 +450,7 @@ class DualStreamAudioController {
       const audioContext = new AudioContext();
       const tabSource = audioContext.createMediaStreamSource(remoteStream);
       tabSource.connect(audioContext.destination);
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume();
-      }
+      await tryResumeAudioContext(audioContext, 800);
       this.audioContext = audioContext;
     } else {
       const desktopConstraints = {
@@ -496,84 +520,113 @@ class DualStreamAudioController {
       }
       this.localStream = localStream;
 
-      const localAudioContext = new AudioContext({ sampleRate: 48_000 });
-      const localSource = localAudioContext.createMediaStreamSource(localStream);
-
-      const highPassFilter = localAudioContext.createBiquadFilter();
-      highPassFilter.type = 'highpass';
-      highPassFilter.frequency.setValueAtTime(
-        nrEnabledNow ? 85 : 10,
-        localAudioContext.currentTime,
-      );
-      highPassFilter.Q.setValueAtTime(0.707, localAudioContext.currentTime);
-
-      const localGainNode = localAudioContext.createGain();
-      localGainNode.gain.setValueAtTime(mutedNow ? 0 : 1, localAudioContext.currentTime);
-      const localDest = localAudioContext.createMediaStreamDestination();
-
-      localSource.connect(highPassFilter);
-
+      let recorderStream: MediaStream = localStream;
       let workletLoaded = false;
+
+      let localAudioContext: AudioContext | null = null;
       try {
-        const resolvedWorkletUrl =
-          rnnoiseWorkletUrl.startsWith('http://') ||
-          rnnoiseWorkletUrl.startsWith('https://') ||
-          rnnoiseWorkletUrl.startsWith('chrome-extension://')
-            ? rnnoiseWorkletUrl
-            : chrome.runtime.getURL(rnnoiseWorkletUrl.replace(/^\//, ''));
-        await localAudioContext.audioWorklet.addModule(resolvedWorkletUrl);
-        const rnnoiseNode = new AudioWorkletNode(localAudioContext, 'rnnoise-processor', {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          outputChannelCount: [1],
-          processorOptions: {
-            bypass: !nrEnabledNow,
-          },
-        });
-
-        rnnoiseNode.port.onmessage = (
-          event: MessageEvent<
-            | { type: 'ready'; ok: boolean; error?: string }
-            | { type: 'vad'; vad: number; rms: number }
-          >,
-        ) => {
-          const msg = event.data;
-          if (!msg || typeof msg !== 'object') return;
-          if (msg.type === 'ready') {
-            this.rnnoiseReady = Boolean(msg.ok);
-            this.localRecorder?.setVadGatingEnabled(this.noiseReductionEnabled && this.rnnoiseReady);
-          } else if (msg.type === 'vad') {
-            this.localRecorder?.reportSpeechActivity(msg.vad, msg.rms);
-          }
-        };
-
-        highPassFilter.connect(rnnoiseNode);
-        rnnoiseNode.connect(localGainNode);
-        this.rnnoiseNode = rnnoiseNode;
-        this.rnnoiseReady = true;
-        workletLoaded = true;
+        localAudioContext = new AudioContext({ sampleRate: 48_000 });
       } catch {
-        // Graceful fallback: pure Web Audio DSP (high-pass + low-pass + gentle dynamics)
-        const lowPass = localAudioContext.createBiquadFilter();
-        lowPass.type = 'lowpass';
-        lowPass.frequency.setValueAtTime(7500, localAudioContext.currentTime);
-        highPassFilter.connect(lowPass);
-        lowPass.connect(localGainNode);
+        localAudioContext = new AudioContext();
+      }
+
+      const contextRunning = await tryResumeAudioContext(localAudioContext, 800);
+
+      if (contextRunning) {
+        const localSource = localAudioContext.createMediaStreamSource(localStream);
+
+        const highPassFilter = localAudioContext.createBiquadFilter();
+        highPassFilter.type = 'highpass';
+        highPassFilter.frequency.setValueAtTime(
+          nrEnabledNow ? 85 : 10,
+          localAudioContext.currentTime,
+        );
+        highPassFilter.Q.setValueAtTime(0.707, localAudioContext.currentTime);
+
+        const localGainNode = localAudioContext.createGain();
+        localGainNode.gain.setValueAtTime(mutedNow ? 0 : 1, localAudioContext.currentTime);
+        const localDest = localAudioContext.createMediaStreamDestination();
+
+        localSource.connect(highPassFilter);
+
+        try {
+          const resolvedWorkletUrl =
+            rnnoiseWorkletUrl.startsWith('http://') ||
+            rnnoiseWorkletUrl.startsWith('https://') ||
+            rnnoiseWorkletUrl.startsWith('chrome-extension://')
+              ? rnnoiseWorkletUrl
+              : chrome.runtime.getURL(rnnoiseWorkletUrl.replace(/^\//, ''));
+          await withTimeout(
+            localAudioContext.audioWorklet.addModule(resolvedWorkletUrl),
+            2500,
+            'RNNoise AudioWorklet load timed out',
+          );
+          const rnnoiseNode = new AudioWorkletNode(localAudioContext, 'rnnoise-processor', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [1],
+            processorOptions: {
+              bypass: !nrEnabledNow,
+            },
+          });
+
+          rnnoiseNode.port.onmessage = (
+            event: MessageEvent<
+              | { type: 'ready'; ok: boolean; error?: string }
+              | { type: 'vad'; vad: number; rms: number }
+            >,
+          ) => {
+            const msg = event.data;
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'ready') {
+              this.rnnoiseReady = Boolean(msg.ok);
+              this.localRecorder?.setVadGatingEnabled(
+                this.noiseReductionEnabled && this.rnnoiseReady,
+              );
+            } else if (msg.type === 'vad') {
+              this.localRecorder?.reportSpeechActivity(msg.vad, msg.rms);
+            }
+          };
+
+          highPassFilter.connect(rnnoiseNode);
+          rnnoiseNode.connect(localGainNode);
+          this.rnnoiseNode = rnnoiseNode;
+          this.rnnoiseReady = true;
+          workletLoaded = true;
+        } catch {
+          // Graceful fallback: pure Web Audio DSP (high-pass + low-pass)
+          const lowPass = localAudioContext.createBiquadFilter();
+          lowPass.type = 'lowpass';
+          lowPass.frequency.setValueAtTime(7500, localAudioContext.currentTime);
+          highPassFilter.connect(lowPass);
+          lowPass.connect(localGainNode);
+          this.rnnoiseNode = null;
+          this.rnnoiseReady = false;
+        }
+
+        localGainNode.connect(localDest);
+        this.localAudioContext = localAudioContext;
+        this.localHighPassFilter = highPassFilter;
+        this.localGainNode = localGainNode;
+        recorderStream = localDest.stream;
+      } else {
+        // Offscreen AudioContext remained suspended; fall back directly to localStream
+        // so recording never hangs or outputs silence.
+        try {
+          await localAudioContext.close();
+        } catch {
+          // Ignore close error
+        }
+        this.localAudioContext = null;
+        this.localHighPassFilter = null;
+        this.localGainNode = null;
         this.rnnoiseNode = null;
         this.rnnoiseReady = false;
       }
 
-      localGainNode.connect(localDest);
-      if (localAudioContext.state === 'suspended') {
-        await localAudioContext.resume();
-      }
-      this.localAudioContext = localAudioContext;
-      this.localHighPassFilter = highPassFilter;
-      this.localGainNode = localGainNode;
-
       this.localRecorder = new IndependentTrackRecorder({
         track: 'local',
-        stream: localDest.stream,
+        stream: recorderStream,
         sessionId: params.sessionId,
         apiBaseUrl: params.apiBaseUrl,
         startedAtMs: params.startedAtMs,

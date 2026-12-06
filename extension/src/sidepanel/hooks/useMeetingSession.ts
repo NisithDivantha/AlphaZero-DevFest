@@ -607,6 +607,7 @@ export function useMeetingSession({
       })) as StartRecordingResponse | undefined;
 
       if (!startResp?.ok) {
+        dispatch({ type: 'FATAL_ERROR' });
         showSnackbar(
           startResp?.error ?? 'Could not start recording. Open a Google Meet tab first.',
           'error',
@@ -614,9 +615,17 @@ export function useMeetingSession({
         return;
       }
 
+      dispatch({
+        type: 'RECORDING_STATE_CHANGED',
+        state: 'recording',
+        finalizationStage: null,
+        sessionId: created.session_id,
+        startedAtMs: startResp.startedAtMs ?? Date.now(),
+      });
       onSessionStarted();
       showSnackbar('Live dual-stream bilingual facilitator started.');
     } catch (error) {
+      dispatch({ type: 'FATAL_ERROR' });
       showSnackbar(
         error instanceof Error ? error.message : 'Failed to initialize session.',
         'error',

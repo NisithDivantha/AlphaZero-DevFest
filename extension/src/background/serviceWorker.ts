@@ -94,17 +94,24 @@ chrome.action.onClicked.addListener((tab) => {
   void syncActiveTabMeetPreview(tab);
 });
 
+let sessionWriteQueue: Promise<unknown> = Promise.resolve();
+
 async function getSessionState(): Promise<StoredSessionState> {
   const result = await chrome.storage.session.get(SESSION_STORAGE_KEY);
   const stored = result[SESSION_STORAGE_KEY] as Partial<StoredSessionState> | undefined;
   return { ...DEFAULT_SESSION_STATE, ...stored };
 }
 
-async function setSessionState(patch: Partial<StoredSessionState>): Promise<StoredSessionState> {
-  const current = await getSessionState();
-  const next: StoredSessionState = { ...current, ...patch };
-  await chrome.storage.session.set({ [SESSION_STORAGE_KEY]: next });
-  return next;
+function setSessionState(patch: Partial<StoredSessionState>): Promise<StoredSessionState> {
+  const execute = async (): Promise<StoredSessionState> => {
+    const current = await getSessionState();
+    const next: StoredSessionState = { ...current, ...patch };
+    await chrome.storage.session.set({ [SESSION_STORAGE_KEY]: next });
+    return next;
+  };
+  const nextOp = sessionWriteQueue.then(execute, execute);
+  sessionWriteQueue = nextOp.catch(() => {});
+  return nextOp;
 }
 
 function broadcastToSidePanel(message: BackgroundToSidePanelMessage): void {
@@ -377,6 +384,43 @@ async function acquireMeetStreamId(
   }
 }
 
+async function sendToOffscreen<T = { ok?: boolean; error?: string }>(
+  message: BackgroundToOffscreenMessage,
+  timeoutMs = 12_000,
+): Promise<T> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      const response = await new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('Offscreen audio capture timed out while starting.')),
+          timeoutMs,
+        );
+        chrome.runtime.sendMessage(message).then(
+          (res) => {
+            clearTimeout(timer);
+            resolve(res as T);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
+      return response;
+    } catch (error) {
+      lastError = error;
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (errMsg.includes('Receiving end does not exist') && attempt < 5) {
+        await sleep(100);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Offscreen document unreachable.');
+}
+
 async function handleStartRecording(
   sessionId: string,
   apiBaseUrl: string,
@@ -385,11 +429,16 @@ async function handleStartRecording(
 ): Promise<StartRecordingResponse> {
   const current = await getSessionState();
   if (current.state !== 'idle') {
-    return {
-      ok: false,
-      code: 'ALREADY_ACTIVE',
-      error: `Recording is already ${current.state}.`,
-    };
+    // Auto-recover if a previous start attempt was interrupted before offscreen capture ran
+    if (current.state === 'starting' && !(await hasOffscreenDocument())) {
+      await setSessionState({ state: 'idle', finalizationStage: null });
+    } else {
+      return {
+        ok: false,
+        code: 'ALREADY_ACTIVE',
+        error: `Recording is already ${current.state}.`,
+      };
+    }
   }
 
   await setSessionState({ state: 'starting', finalizationStage: null });
@@ -406,8 +455,16 @@ async function handleStartRecording(
   try {
     const activeTab = await queryFocusedActiveTab();
     if (!activeTab?.id) {
-      await setSessionState({ state: 'idle' });
+      await setSessionState({ state: 'idle', finalizationStage: null });
       await updateActionBadge('idle');
+      broadcastToSidePanel({
+        type: 'RECORDING_STATE_CHANGED',
+        state: 'idle',
+        finalizationStage: null,
+        sessionId: null,
+        startedAtMs: null,
+        micEnabled: false,
+      });
       return {
         ok: false,
         code: 'NO_ACTIVE_TAB',
@@ -417,8 +474,16 @@ async function handleStartRecording(
 
     const tabUrl = activeTab.url ?? '';
     if (!tabUrl.startsWith('https://meet.google.com/')) {
-      await setSessionState({ state: 'idle' });
+      await setSessionState({ state: 'idle', finalizationStage: null });
       await updateActionBadge('idle');
+      broadcastToSidePanel({
+        type: 'RECORDING_STATE_CHANGED',
+        state: 'idle',
+        finalizationStage: null,
+        sessionId: null,
+        startedAtMs: null,
+        micEnabled: false,
+      });
       return {
         ok: false,
         code: 'NOT_MEET_TAB',
@@ -479,7 +544,10 @@ async function handleStartRecording(
       localUserMuted: initialLocalUserMuted,
       noiseReductionEnabled: effectiveNoiseReduction,
     };
-    await chrome.runtime.sendMessage(offscreenMsg);
+    const offscreenResp = await sendToOffscreen<{ ok?: boolean; error?: string }>(offscreenMsg);
+    if (offscreenResp && offscreenResp.ok === false) {
+      throw new Error(offscreenResp.error ?? 'Offscreen audio capture failed.');
+    }
 
     await updateActionBadge('recording');
     broadcastToSidePanel({
@@ -491,7 +559,7 @@ async function handleStartRecording(
       micEnabled: true,
     });
 
-    return { ok: true, micEnabled: true };
+    return { ok: true, micEnabled: true, startedAtMs };
   } catch (error) {
     const message =
       error instanceof Error ? error.message : 'Unable to start tab audio capture.';
@@ -796,7 +864,16 @@ chrome.runtime.onMessage.addListener(
 
       case 'OFFSCREEN_CAPTURE_READY': {
         void (async () => {
-          const next = await setSessionState({ micEnabled: message.micEnabled });
+          const current = await getSessionState();
+          const nextState: RecordingState =
+            current.state === 'starting' || current.state === 'recording'
+              ? 'recording'
+              : current.state;
+          const next = await setSessionState({
+            state: nextState,
+            finalizationStage: nextState === 'recording' ? null : current.finalizationStage,
+            micEnabled: message.micEnabled,
+          });
           // Re-assert latest Google Meet mute state once offscreen capture finishes initializing
           const muteMsg: BackgroundToOffscreenMessage = {
             type: 'OFFSCREEN_SET_LOCAL_MIC_MUTED',
@@ -806,6 +883,7 @@ chrome.runtime.onMessage.addListener(
           broadcastToSidePanel({
             type: 'RECORDING_STATE_CHANGED',
             state: next.state,
+            finalizationStage: next.finalizationStage,
             sessionId: next.sessionId,
             startedAtMs: next.startedAtMs,
             micEnabled: message.micEnabled,

@@ -312,6 +312,7 @@ export interface StartRecordingResponse {
   error?: string;
   code?: string;
   micEnabled?: boolean;
+  startedAtMs?: number;
   warning?: string;
 }
 
