@@ -8,6 +8,7 @@
     "desktopCapture",
     "tabs",
     "activeTab",
+    "scripting",
     "sidePanel",
     "offscreen",
     "storage"

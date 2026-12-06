@@ -84,6 +84,7 @@ chrome.action.onClicked.addListener((tab) => {
   if (tab.windowId !== undefined) {
     void chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
   }
+  void syncActiveTabMeetPreview(tab);
 });
 
 async function getSessionState(): Promise<StoredSessionState> {
@@ -136,25 +137,88 @@ async function closeOffscreenDocumentIfOpen(): Promise<void> {
   }
 }
 
+interface ContentSpeakerSnapshotResponse {
+  ok?: boolean;
+  speakers?: string[];
+  isOverlap?: boolean;
+  localUserName?: string;
+  localUserMuted?: boolean;
+  participants?: string[];
+}
+
 function isMeetUrl(url?: string): boolean {
   return Boolean(url?.startsWith('https://meet.google.com/'));
 }
 
-async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean> {
-  let activeTab = tab;
-  if (!activeTab) {
+async function queryFocusedActiveTab(): Promise<chrome.tabs.Tab | undefined> {
+  try {
+    // In a service worker, lastFocusedWindow targets the user's active browser window reliably.
+    const [lastFocused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (lastFocused) return lastFocused;
+    const [queried] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return queried;
+  } catch {
+    return undefined;
+  }
+}
+
+const injectingMeetTabs = new Map<number, Promise<boolean>>();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function ensureMeetContentScript(tabId: number): Promise<boolean> {
+  const existing = injectingMeetTabs.get(tabId);
+  if (existing) return existing;
+
+  const files = chrome.runtime.getManifest().content_scripts?.[0]?.js ?? [];
+  if (files.length === 0) return false;
+
+  const task = (async () => {
     try {
-      const [queried] = await chrome.tabs.query({ active: true, currentWindow: true });
-      activeTab = queried;
-      if (!activeTab) {
-        const [lastFocused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-        activeTab = lastFocused;
-      }
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files,
+      });
+      return true;
     } catch {
       return false;
+    } finally {
+      injectingMeetTabs.delete(tabId);
     }
-  }
+  })();
 
+  injectingMeetTabs.set(tabId, task);
+  return task;
+}
+
+async function sendToMeetTab<T = unknown>(
+  tabId: number,
+  message: BackgroundToContentMessage,
+): Promise<T | null> {
+  try {
+    return (await chrome.tabs.sendMessage(tabId, message)) as T;
+  } catch {
+    // Meet tab was likely already open before extension load/reload; inject content script dynamically.
+    const injected = await ensureMeetContentScript(tabId);
+    if (!injected) return null;
+
+    // CRXJS loads content scripts via an async dynamic import() loader stub, so retry briefly
+    // until the module finishes initializing and registers chrome.runtime.onMessage.
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        return (await chrome.tabs.sendMessage(tabId, message)) as T;
+      } catch {
+        await sleep(100);
+      }
+    }
+    return null;
+  }
+}
+
+async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean> {
+  const activeTab = tab ?? (await queryFocusedActiveTab());
   const onMeet = isMeetUrl(activeTab?.url);
   const current = await getSessionState();
 
@@ -162,7 +226,34 @@ async function syncActiveTabMeetPreview(tab?: chrome.tabs.Tab): Promise<boolean>
 
   if (current.state === 'idle') {
     if (onMeet && activeTab?.id !== undefined) {
-      await sendToMeetTab(activeTab.id, { type: 'CONTENT_REQUEST_SPEAKER_SNAPSHOT' });
+      const response = await sendToMeetTab<ContentSpeakerSnapshotResponse>(activeTab.id, {
+        type: 'CONTENT_REQUEST_SPEAKER_SNAPSHOT',
+      });
+      if (response?.ok) {
+        const speakers = response.speakers ?? [];
+        const detectedSpeakers = mergeSpeakerNames(
+          response.participants,
+          speakers,
+          response.localUserName ? [response.localUserName] : [],
+        );
+        await setSessionState({
+          activeSpeakers: speakers,
+          detectedSpeakers,
+          isOverlap: Boolean(response.isOverlap),
+          ...(response.localUserName ? { localUserName: response.localUserName } : {}),
+          ...(response.localUserMuted !== undefined
+            ? { localUserMuted: response.localUserMuted }
+            : {}),
+        });
+        broadcastToSidePanel({
+          type: 'ACTIVE_SPEAKERS_LIVE',
+          speakers,
+          isOverlap: Boolean(response.isOverlap),
+          localUserName: response.localUserName,
+          localUserMuted: response.localUserMuted,
+          participants: detectedSpeakers,
+        });
+      }
     } else {
       await setSessionState({ activeSpeakers: [], detectedSpeakers: [], isOverlap: false });
       broadcastToSidePanel({
@@ -194,14 +285,6 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     void syncActiveTabMeetPreview(tab);
   }
 });
-
-async function sendToMeetTab(tabId: number, message: BackgroundToContentMessage): Promise<void> {
-  try {
-    await chrome.tabs.sendMessage(tabId, message);
-  } catch {
-    // Content script may not be loaded on older Meet tabs opened prior to extension reload
-  }
-}
 
 async function updateActionBadge(state: RecordingState): Promise<void> {
   if (state === 'recording') {
@@ -295,7 +378,7 @@ async function handleStartRecording(
   await updateActionBadge('starting');
 
   try {
-    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const activeTab = await queryFocusedActiveTab();
     if (!activeTab?.id) {
       await setSessionState({ state: 'idle' });
       await updateActionBadge('idle');

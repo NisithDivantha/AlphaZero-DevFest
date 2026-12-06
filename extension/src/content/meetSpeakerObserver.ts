@@ -105,6 +105,18 @@ function hasActiveSpeakerAccentColor(cssText: string): boolean {
   return false;
 }
 
+interface SpeakerSnapshotPayload {
+  speakers: string[];
+  isOverlap: boolean;
+  localUserName?: string;
+  localUserMuted: boolean;
+  participants: string[];
+}
+
+interface WindowWithFacilitatorObserver extends Window {
+  __meetAiFacilitatorCleanup?: () => void;
+}
+
 class MeetSpeakerObserver {
   private sessionId: string | null = null;
   private startedAtMs = 0;
@@ -161,13 +173,40 @@ class MeetSpeakerObserver {
     }, SAMPLE_INTERVAL_MS);
   }
 
-  public requestSnapshot(): void {
+  public requestSnapshot(): SpeakerSnapshotPayload {
     if (!this.isObserving) {
       this.startPreview();
-      return;
+    } else {
+      this.attachPipObserverIfNeeded();
+      this.sampleDom(true);
     }
-    this.attachPipObserverIfNeeded();
-    this.sampleDom(true);
+    return {
+      speakers: [...this.currentSpeakers],
+      isOverlap: this.currentSpeakers.length > 1,
+      localUserName: this.detectedLocalUserName,
+      localUserMuted: this.localUserMuted,
+      participants: [...this.knownParticipants],
+    };
+  }
+
+  public dispose(): void {
+    this.isObserving = false;
+    this.sessionId = null;
+    const docPiP = (window as WindowWithDocPiP).documentPictureInPicture;
+    docPiP?.removeEventListener('enter', this.handlePipEnter);
+    this.mainObserver?.disconnect();
+    this.mainObserver = null;
+    this.pipObserver?.disconnect();
+    this.pipObserver = null;
+    this.observedPipDoc = null;
+    if (this.sampleTimer !== null) {
+      window.clearInterval(this.sampleTimer);
+      this.sampleTimer = null;
+    }
+    if (this.flushTimer !== null) {
+      window.clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
   }
 
   public start(sessionId: string, startedAtMs: number): void {
@@ -913,29 +952,41 @@ class MeetSpeakerObserver {
   }
 }
 
+const winWithObserver = window as WindowWithFacilitatorObserver;
+winWithObserver.__meetAiFacilitatorCleanup?.();
+
 const observer = new MeetSpeakerObserver();
 // Begin lightweight live speaker preview immediately on Google Meet pages
 observer.startPreview();
 
-chrome.runtime.onMessage.addListener(
-  (message: BackgroundToContentMessage, _sender, sendResponse) => {
-    if (!message || typeof message !== 'object') return;
+const handleRuntimeMessage = (
+  message: BackgroundToContentMessage,
+  _sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void,
+) => {
+  if (!message || typeof message !== 'object') return;
 
-    switch (message.type) {
-      case 'CONTENT_START_OBSERVING':
-        observer.start(message.sessionId, message.startedAtMs);
-        sendResponse({ ok: true });
-        return;
-      case 'CONTENT_STOP_OBSERVING':
-        observer.stop();
-        sendResponse({ ok: true });
-        return;
-      case 'CONTENT_REQUEST_SPEAKER_SNAPSHOT':
-        observer.requestSnapshot();
-        sendResponse({ ok: true });
-        return;
-      default:
-        return;
+  switch (message.type) {
+    case 'CONTENT_START_OBSERVING':
+      observer.start(message.sessionId, message.startedAtMs);
+      sendResponse({ ok: true });
+      return;
+    case 'CONTENT_STOP_OBSERVING':
+      observer.stop();
+      sendResponse({ ok: true });
+      return;
+    case 'CONTENT_REQUEST_SPEAKER_SNAPSHOT': {
+      const snapshot = observer.requestSnapshot();
+      sendResponse({ ok: true, ...snapshot });
+      return;
     }
-  },
-);
+    default:
+      return;
+  }
+};
+
+chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+winWithObserver.__meetAiFacilitatorCleanup = () => {
+  chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
+  observer.dispose();
+};
