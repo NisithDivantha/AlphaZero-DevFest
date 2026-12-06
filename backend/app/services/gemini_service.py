@@ -273,6 +273,7 @@ class GeminiService:
             or os.getenv("TRANSCRIBE_MODEL", "").strip()
         )
         self.transcribe_model = configured_transcribe or self.reasoning_model
+        self.last_usage_tokens: int = 0
         self._client: genai.Client | None = None
 
     def _get_client(self) -> genai.Client:
@@ -372,6 +373,18 @@ class GeminiService:
                 )
             else:
                 raise
+
+        usage = getattr(response, "usage_metadata", None)
+        if usage is not None:
+            total = getattr(usage, "total_token_count", None)
+            if isinstance(total, int) and total > 0:
+                self.last_usage_tokens = total
+            else:
+                prompt_toks = getattr(usage, "prompt_token_count", 0) or 0
+                cand_toks = getattr(usage, "candidates_token_count", 0) or 0
+                self.last_usage_tokens = int(prompt_toks) + int(cand_toks)
+        else:
+            self.last_usage_tokens = 0
 
         parsed = (
             response.parsed

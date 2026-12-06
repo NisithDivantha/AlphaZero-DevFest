@@ -206,6 +206,9 @@ async def transcribe_chunk(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Gemini transcription failed: {exc}") from exc
 
+    chunk_tokens = max(0, int(getattr(gemini, "last_usage_tokens", 0) or 0))
+    session.total_tokens_used += chunk_tokens
+
     merged = store.add_transcript_segments(session_id, new_segments)
     return TranscribeChunkResponse(
         session_id=session_id,
@@ -213,6 +216,9 @@ async def transcribe_chunk(
         chunk_start_sec=chunk_start_sec,
         segments=merged,
         total_segments=len(session.transcript),
+        tokens_used=chunk_tokens,
+        total_tokens_used=session.total_tokens_used,
+        clips_sent=len(session.audio_chunks),
     )
 
 

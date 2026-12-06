@@ -145,6 +145,9 @@ class TranscribeChunkResponse(BaseModel):
     chunk_start_sec: float
     segments: list[TranscriptSegment] = Field(default_factory=list)
     total_segments: int
+    tokens_used: int = 0
+    total_tokens_used: int = 0
+    clips_sent: int = 0
 
 
 class PulseRequest(BaseModel):

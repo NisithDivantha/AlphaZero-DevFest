@@ -39,6 +39,7 @@ class MeetingSession:
     transcript: list[TranscriptSegment] = field(default_factory=list)
     speaker_intervals: list[SpeakerInterval] = field(default_factory=list)
     audio_chunks: list[StoredAudioChunk] = field(default_factory=list)
+    total_tokens_used: int = 0
     latest_pulse: FacilitatorPulse | None = None
 
 
