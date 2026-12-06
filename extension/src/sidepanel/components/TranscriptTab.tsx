@@ -1,18 +1,21 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
-import facilitatorLogoUrl from '../../assets/facilitator-logo.svg';
-import type { TranscriptSegment } from '../../shared/messages';
-import { AddIcon, CloseIcon, MicIcon, OverlapIcon, TuneIcon } from './Icons';
-import { SetupDrawer } from './SetupDrawer';
+import { useEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
+import facilitatorLogoUrl from "../../assets/facilitator-logo.svg";
+import type { TranscriptSegment } from "../../shared/messages";
+import type { LocalMicMeterState } from "../hooks/useLocalMicMeter";
+import { AddIcon, CloseIcon, MicIcon, OverlapIcon, TuneIcon } from "./Icons";
+import { SetupDrawer } from "./SetupDrawer";
 
 interface TranscriptTabProps {
   segments: TranscriptSegment[];
   activeSpeakers: string[];
   detectedSpeakers: string[];
   localSpeakerName: string;
+  localUserMuted: boolean;
+  micMeter: LocalMicMeterState;
   isLiveOverlap: boolean;
   isRecording: boolean;
   isOnMeetTab: boolean;
-  micPermission: 'granted' | 'prompt' | 'denied';
+  micPermission: "granted" | "prompt" | "denied";
   onEnableMic: () => void;
   isUploadingDemo: boolean;
   meetingTitle: string;
@@ -28,12 +31,12 @@ function formatTimestamp(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 function getInitials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '?';
+  if (words.length === 0) return "?";
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
   return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
 }
@@ -43,6 +46,8 @@ export function TranscriptTab({
   activeSpeakers,
   detectedSpeakers,
   localSpeakerName,
+  localUserMuted,
+  micMeter,
   isLiveOverlap,
   isRecording,
   isOnMeetTab,
@@ -59,30 +64,30 @@ export function TranscriptTab({
 }: TranscriptTabProps): ReactElement {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const [setupDone, setSetupDone] = useState(false);
-  const [draftTopic, setDraftTopic] = useState('');
+  const [draftTopic, setDraftTopic] = useState("");
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [segments.length]);
 
   const showOnboarding = segments.length === 0 && !isRecording;
-  const micGranted = micPermission === 'granted';
+  const micGranted = micPermission === "granted";
   const showSpeakersPanel =
     isOnMeetTab || isRecording || activeSpeakers.length > 0 || detectedSpeakers.length > 0;
   const showSpeakingNowRow = isOnMeetTab || isRecording || activeSpeakers.length > 0;
   const activeSpeakerKeys = new Set(activeSpeakers.map((name) => name.toLowerCase()));
 
   const keywordCount = keywordsInput
-    .split(',')
+    .split(",")
     .map((k) => k.trim())
     .filter(Boolean).length;
   const hasCustomSetup =
     agendaTopics.length > 0 ||
     keywordCount > 0 ||
-    (meetingTitle.trim().length > 0 && meetingTitle.trim() !== 'Google Meet Session');
+    (meetingTitle.trim().length > 0 && meetingTitle.trim() !== "Google Meet Session");
 
   const setupSummaryParts: string[] = [];
-  if (meetingTitle.trim() && meetingTitle.trim() !== 'Google Meet Session') {
+  if (meetingTitle.trim() && meetingTitle.trim() !== "Google Meet Session") {
     setupSummaryParts.push(meetingTitle.trim());
   }
   if (agendaTopics.length > 0) setupSummaryParts.push(`${agendaTopics.length} agenda`);
@@ -93,12 +98,12 @@ export function TranscriptTab({
     const trimmed = draftTopic.trim();
     if (!trimmed) return;
     onAddAgendaTopic(trimmed);
-    setDraftTopic('');
+    setDraftTopic("");
   };
 
   return (
     <div className="tab-panel" role="tabpanel" aria-label="Transcript">
-      <div className={`scroll-content${showOnboarding ? ' scroll-content--centered' : ''}`}>
+      <div className={`scroll-content${showOnboarding ? " scroll-content--centered" : ""}`}>
         {!showOnboarding && (
           <SetupDrawer
             variant="compact"
@@ -115,7 +120,7 @@ export function TranscriptTab({
 
         {showSpeakersPanel && (
           <section
-            className={`speakers-panel${showOnboarding ? ' speakers-panel--onboarding' : ''}`}
+            className={`speakers-panel${showOnboarding ? " speakers-panel--onboarding" : ""}`}
             aria-label="Speakers"
           >
             {showSpeakingNowRow && (
@@ -123,27 +128,44 @@ export function TranscriptTab({
                 <span
                   className={`speaking-dot${
                     isLiveOverlap
-                      ? ' speaking-dot--overlap'
+                      ? " speaking-dot--overlap"
                       : activeSpeakers.length > 0
-                        ? ' speaking-dot--active'
-                        : ''
+                        ? " speaking-dot--active"
+                        : ""
                   }`}
                   aria-hidden="true"
                 />
-                <span className="speaking-label">
-                  {isLiveOverlap ? 'Overlap' : 'Speaking'}
-                </span>
+                <span className="speaking-label">{isLiveOverlap ? "Overlap" : "Speaking"}</span>
                 <span
                   className={`speaking-names${
-                    activeSpeakers.length === 0 ? ' speaking-names--idle' : ''
+                    activeSpeakers.length === 0 ? " speaking-names--idle" : ""
                   }`}
                 >
-                  {activeSpeakers.length > 0 ? activeSpeakers.join(', ') : 'No one speaking'}
+                  {activeSpeakers.length > 0 ? activeSpeakers.join(", ") : "No one speaking"}
                 </span>
                 {isLiveOverlap && (
                   <span className="speaking-overlap-icon" aria-hidden="true">
                     <OverlapIcon size={15} />
                   </span>
+                )}
+                {localUserMuted ? (
+                  <span className="mic-state-label">Muted</span>
+                ) : (
+                  micMeter.isActive && (
+                    <span
+                      className={`live-waveform${micMeter.isSpeaking ? " live-waveform--active" : ""}`}
+                      aria-label="Live microphone audio level"
+                      title="Microphone active"
+                    >
+                      {micMeter.levels.map((level, idx) => (
+                        <span
+                          key={idx}
+                          className="live-waveform-bar"
+                          style={{ height: `${Math.round(4 + level * 14)}px` }}
+                        />
+                      ))}
+                    </span>
+                  )
                 )}
               </div>
             )}
@@ -161,22 +183,22 @@ export function TranscriptTab({
                   {detectedSpeakers.map((name) => {
                     const isCurrentlySpeaking = activeSpeakerKeys.has(name.toLowerCase());
                     const isLocalUser =
-                      localSpeakerName.toLowerCase() !== 'you' &&
+                      localSpeakerName.toLowerCase() !== "you" &&
                       name.toLowerCase() === localSpeakerName.toLowerCase();
                     return (
                       <span
                         key={name}
                         className={`speaker-tag${
-                          isCurrentlySpeaking ? ' speaker-tag--speaking' : ''
+                          isCurrentlySpeaking ? " speaker-tag--speaking" : ""
                         }`}
                       >
                         <span
                           className={`speaker-tag-dot${
                             isCurrentlySpeaking
                               ? isLiveOverlap
-                                ? ' speaker-tag-dot--overlap'
-                                : ' speaker-tag-dot--active'
-                              : ''
+                                ? " speaker-tag-dot--overlap"
+                                : " speaker-tag-dot--active"
+                              : ""
                           }`}
                           aria-hidden="true"
                         />
@@ -335,8 +357,8 @@ export function TranscriptTab({
                 <h2 className="onboarding-title">Ready to Facilitate</h2>
                 <p className="onboarding-desc">
                   {setupSummaryParts.length > 0
-                    ? setupSummaryParts.join(' · ')
-                    : 'Click Start Facilitator below when you are ready.'}
+                    ? setupSummaryParts.join(" · ")
+                    : "Click Start Facilitator below when you are ready."}
                 </p>
               </div>
               <button
@@ -355,17 +377,15 @@ export function TranscriptTab({
               <img src={facilitatorLogoUrl} alt="" width={34} height={34} />
             </span>
             <h2 className="empty-state-title">Listening…</h2>
-            <p className="empty-state-desc">
-              Transcript appears here in English and සිංහල.
-            </p>
+            <p className="empty-state-desc">Transcript appears here in English and සිංහල.</p>
           </div>
         ) : (
           segments.map((segment) => {
-            const isLocal = segment.track === 'local';
+            const isLocal = segment.track === "local";
             return (
               <article
                 key={segment.id}
-                className={`transcript-card${isLocal ? ' transcript-card--local' : ''}`}
+                className={`transcript-card${isLocal ? " transcript-card--local" : ""}`}
               >
                 <div className="transcript-card-meta">
                   <div className="speaker-identity">
@@ -374,7 +394,7 @@ export function TranscriptTab({
                     </span>
                     <span className="speaker-name">
                       {segment.speaker}
-                      {isLocal && segment.speaker.toLowerCase() !== 'you' ? ' (You)' : ''}
+                      {isLocal && segment.speaker.toLowerCase() !== "you" ? " (You)" : ""}
                     </span>
                   </div>
                   <time className="transcript-time">{formatTimestamp(segment.timestamp_sec)}</time>
@@ -388,8 +408,8 @@ export function TranscriptTab({
                     <span>
                       Overlap
                       {segment.overlap_speakers.length > 0
-                        ? ` · ${segment.overlap_speakers.join(' + ')}`
-                        : ''}
+                        ? ` · ${segment.overlap_speakers.join(" + ")}`
+                        : ""}
                     </span>
                   </span>
                 )}

@@ -42,6 +42,7 @@ import {
 import { Snackbar, type SnackbarNotice } from './components/Snackbar';
 import { TopAppBar } from './components/TopAppBar';
 import { TranscriptTab } from './components/TranscriptTab';
+import { useLocalMicMeter } from './hooks/useLocalMicMeter';
 import { buildFollowUpEmail, buildMarkdownExport } from './utils/exportFormatters';
 
 type ActiveTab = 'transcript' | 'facilitator' | 'ask';
@@ -103,6 +104,7 @@ export default function App(): ReactElement {
   const [detectedSpeakers, setDetectedSpeakers] = useState<string[]>([]);
   const [isLiveOverlap, setIsLiveOverlap] = useState(false);
   const [isOnMeetTab, setIsOnMeetTab] = useState(false);
+  const [localUserMuted, setLocalUserMuted] = useState(false);
 
   const recordingStateRef = useRef<RecordingState>(recordingState);
   recordingStateRef.current = recordingState;
@@ -189,6 +191,7 @@ export default function App(): ReactElement {
         setDetectedSpeakers(status.detectedSpeakers ?? []);
         setIsLiveOverlap(Boolean(status.isOverlap));
         setIsOnMeetTab(Boolean(status.isOnMeetTab));
+        setLocalUserMuted(Boolean(status.localUserMuted));
         if (status.localUserName) setLocalSpeakerName(status.localUserName);
       } catch {
         // Service worker may not be awake yet
@@ -317,6 +320,9 @@ export default function App(): ReactElement {
         case 'ACTIVE_SPEAKERS_LIVE': {
           setActiveSpeakers(message.speakers);
           setIsLiveOverlap(message.isOverlap);
+          if (message.localUserMuted !== undefined) {
+            setLocalUserMuted(message.localUserMuted);
+          }
           const incoming = mergeUniqueSpeakers(
             message.participants,
             message.speakers,
@@ -735,6 +741,30 @@ export default function App(): ReactElement {
   const hasStartedFacilitator =
     recordingState !== 'idle' || Boolean(sessionId) || isUploadingDemo;
 
+  // Live read-only mic waveform & local voice activity whenever unmuted on Google Meet
+  const shouldMonitorLocalMic =
+    micPermission === 'granted' &&
+    (isOnMeetTab || recordingState === 'recording') &&
+    !localUserMuted;
+  const micMeter = useLocalMicMeter(shouldMonitorLocalMic);
+
+  const effectiveActiveSpeakers = useMemo(() => {
+    const localKey = localSpeakerName.trim().toLowerCase();
+    const filteredDom = localUserMuted
+      ? activeSpeakers.filter((name) => {
+          const lower = name.trim().toLowerCase();
+          return lower !== localKey && lower !== 'you';
+        })
+      : activeSpeakers;
+
+    if (!localUserMuted && micMeter.isSpeaking) {
+      return mergeUniqueSpeakers(filteredDom, [localSpeakerName]);
+    }
+    return filteredDom;
+  }, [activeSpeakers, localSpeakerName, localUserMuted, micMeter.isSpeaking]);
+
+  const effectiveIsOverlap = isLiveOverlap || effectiveActiveSpeakers.length > 1;
+
   const allDetectedSpeakers = useMemo(() => {
     const transcriptSpeakers: string[] = [];
     for (const seg of segments) {
@@ -743,8 +773,8 @@ export default function App(): ReactElement {
         transcriptSpeakers.push(...seg.overlap_speakers);
       }
     }
-    return mergeUniqueSpeakers(detectedSpeakers, activeSpeakers, transcriptSpeakers);
-  }, [activeSpeakers, detectedSpeakers, segments]);
+    return mergeUniqueSpeakers(detectedSpeakers, effectiveActiveSpeakers, transcriptSpeakers);
+  }, [detectedSpeakers, effectiveActiveSpeakers, segments]);
 
   return (
     <div className="app-shell">
@@ -807,10 +837,12 @@ export default function App(): ReactElement {
         {activeTab === 'transcript' && (
           <TranscriptTab
             segments={segments}
-            activeSpeakers={activeSpeakers}
+            activeSpeakers={effectiveActiveSpeakers}
             detectedSpeakers={allDetectedSpeakers}
             localSpeakerName={localSpeakerName}
-            isLiveOverlap={isLiveOverlap}
+            localUserMuted={localUserMuted}
+            micMeter={micMeter}
+            isLiveOverlap={effectiveIsOverlap}
             isRecording={recordingState === 'recording'}
             isOnMeetTab={isOnMeetTab}
             micPermission={micPermission}

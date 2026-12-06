@@ -69,12 +69,6 @@ interface DetectedTile {
   isSelf: boolean;
 }
 
-function parseRgbChannels(cssColor: string): [number, number, number] | null {
-  const match = cssColor.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
 /**
  * Returns true if the CSS color string contains a visibly chromatic non-red accent
  * (Meet's active-speaker highlight uses Google Blue or Teal/Cyan depending on theme/PiP).
@@ -117,6 +111,7 @@ class MeetSpeakerObserver {
   private currentIntervalStartSec: number | null = null;
   private pendingIntervals: SpeakerInterval[] = [];
   private detectedLocalUserName: string | undefined;
+  private localUserMuted = false;
   private knownParticipants: string[] = [];
   private lastSentRosterKey = '';
   private lastLiveRosterKey = '';
@@ -297,6 +292,7 @@ class MeetSpeakerObserver {
 
       const docs = this.getActiveDocuments();
       this.detectLocalPresenterBannerName(docs);
+      this.localUserMuted = this.detectLocalMuteState(docs);
 
       const tiles = docs.flatMap((doc) => this.discoverParticipantTiles(doc));
       const speakingNames = new Set<string>();
@@ -304,8 +300,14 @@ class MeetSpeakerObserver {
       let sawSelfTile = false;
 
       // In a solo call, the lone visible tile is the local user
-      if (tiles.length === 1 && !tiles[0].isSelf && tiles[0].name && tiles[0].name.toLowerCase() !== 'you') {
-        this.detectedLocalUserName = this.detectedLocalUserName ?? tiles[0].name;
+      if (tiles.length === 1 && tiles[0].name) {
+        tiles[0].isSelf = true;
+        if (tiles[0].name.toLowerCase() !== 'you') {
+          this.detectedLocalUserName = this.detectedLocalUserName ?? tiles[0].name;
+        }
+        if (this.localUserMuted) {
+          tiles[0].isSpeaking = false;
+        }
       }
 
       for (const tile of tiles) {
@@ -313,6 +315,9 @@ class MeetSpeakerObserver {
           sawSelfTile = true;
           if (tile.name && tile.name.toLowerCase() !== 'you') {
             this.detectedLocalUserName = tile.name;
+          }
+          if (this.localUserMuted) {
+            tile.isSpeaking = false;
           }
         } else if (tile.name) {
           participantSet.add(tile.name);
@@ -335,7 +340,7 @@ class MeetSpeakerObserver {
 
       const nextSpeakers = Array.from(speakingNames).sort((a, b) => a.localeCompare(b));
       const changed = !this.areSpeakerListsEqual(this.currentSpeakers, nextSpeakers);
-      const liveRosterKey = `${this.detectedLocalUserName ?? ''}|${this.knownParticipants.join(',')}`;
+      const liveRosterKey = `${this.detectedLocalUserName ?? ''}|${this.localUserMuted ? '1' : '0'}|${this.knownParticipants.join(',')}`;
       const rosterChanged = liveRosterKey !== this.lastLiveRosterKey;
 
       if (changed) {
@@ -354,12 +359,57 @@ class MeetSpeakerObserver {
           speakers: this.currentSpeakers,
           isOverlap: this.currentSpeakers.length > 1,
           localUserName: this.detectedLocalUserName,
+          localUserMuted: this.localUserMuted,
           participants: this.knownParticipants,
         });
       }
     } catch {
       // Graceful fallback: never crash Meet tab if DOM structure shifts
     }
+  }
+
+  /**
+   * Reads Google Meet's own microphone toggle button in the control bar (or PiP bar)
+   * to authoritatively determine whether the local user is currently muted.
+   */
+  private detectLocalMuteState(docs: Document[]): boolean {
+    for (const doc of docs) {
+      const micButtons = doc.querySelectorAll<HTMLElement>(
+        'button[data-is-muted], button[aria-label*="microphone" i], [role="button"][data-is-muted]',
+      );
+      for (const btn of micButtons) {
+        const rect = btn.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+
+        const label = (btn.getAttribute('aria-label') ?? '').toLowerCase();
+        const tooltip = (btn.getAttribute('data-tooltip') ?? '').toLowerCase();
+        const combined = `${label} ${tooltip}`;
+
+        // Only inspect microphone controls (ignore camera buttons which also use data-is-muted)
+        if (
+          combined.includes('camera') ||
+          combined.includes('video') ||
+          combined.includes('caption')
+        ) {
+          continue;
+        }
+
+        const isMicControl =
+          combined.includes('microphone') ||
+          combined.includes('mic') ||
+          combined.includes('mute') ||
+          combined.includes('unmute');
+        if (!isMicControl) continue;
+
+        const attrMuted = btn.getAttribute('data-is-muted');
+        if (attrMuted === 'true') return true;
+        if (attrMuted === 'false') return false;
+
+        if (/\bturn on microphone\b|\bunmute\b/i.test(combined)) return true;
+        if (/\bturn off microphone\b|\bmute\b/i.test(combined)) return false;
+      }
+    }
+    return false;
   }
 
   private detectLocalPresenterBannerName(docs: Document[]): void {
@@ -458,7 +508,7 @@ class MeetSpeakerObserver {
 
       const { name, isSelf } = this.extractParticipantName(tileEl);
       if (!name) continue;
-      const isSpeaking = this.isTileSpeaking(tileEl);
+      const isSpeaking = this.isTileSpeaking(tileEl, isSelf);
       tiles.push({ name, isSpeaking, isSelf });
     }
 
@@ -581,71 +631,113 @@ class MeetSpeakerObserver {
     return !IGNORED_LABEL_PATTERNS.some((pattern) => pattern.test(text));
   }
 
-  private isTileSpeaking(tileEl: HTMLElement): boolean {
-    const view = tileEl.ownerDocument.defaultView ?? window;
-
-    // 0. If explicitly muted inside the tile, skip
+  private hasVisibleMuteBadge(tileEl: HTMLElement): boolean {
+    // Explicit semantic mute indicators inside tile
     const mutedIndicator = tileEl.querySelector<HTMLElement>(
-      '[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="is muted" i]',
+      '[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="is muted" i], [aria-label*="mic is off" i]',
     );
     if (mutedIndicator) {
       const mRect = mutedIndicator.getBoundingClientRect();
       if (mRect.width > 0 && mRect.height > 0) {
-        return false;
+        return true;
       }
+    }
+
+    // Material Symbols / Google Symbols `mic_off` ligature inside tile
+    const iconCandidates = tileEl.querySelectorAll<HTMLElement>('i, span');
+    for (const el of iconCandidates) {
+      if (el.children.length > 0) continue;
+      const text = el.textContent?.trim();
+      if (text !== 'mic_off' && text !== 'mic_none') continue;
+      if (text === 'mic_off') {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private isTileSpeaking(tileEl: HTMLElement, isSelf: boolean): boolean {
+    const view = tileEl.ownerDocument.defaultView ?? window;
+
+    // 0. Never report a muted tile (or locally muted user) as speaking
+    if (isSelf && this.localUserMuted) {
+      return false;
+    }
+    if (this.hasVisibleMuteBadge(tileEl)) {
+      return false;
     }
 
     // 1. Explicit semantic / ARIA speaking cues
     if (
       tileEl.getAttribute('data-is-speaking') === 'true' ||
       tileEl.querySelector(
-        '[data-is-speaking="true"], [aria-label*="speaking" i], [aria-label*="talking" i]',
+        '[data-is-speaking="true"], [aria-label*="is speaking" i], [aria-label*="talking" i]',
       )
     ) {
       return true;
     }
 
-    // 2. Animated 3-bar sound-level indicator (Meet's equalizer dots/bars)
+    // 2. Animated 3-bar sound-level indicator (strictly narrow vertical equalizer bars, never buttons/icons)
     const barContainers = tileEl.querySelectorAll<HTMLElement>('[jscontroller], [role="img"], div');
     for (const container of barContainers) {
       if (container.children.length !== 3) continue;
-      const rect = container.getBoundingClientRect();
-      if (rect.width === 0 || rect.width > 48 || rect.height === 0 || rect.height > 48) continue;
+      if (container.closest('button, [role="button"], [role="menu"]')) continue;
+      if (container.querySelector('button, svg, img')) continue;
+      if ((container.textContent?.trim().length ?? 0) > 0) continue;
 
+      const rect = container.getBoundingClientRect();
+      if (rect.width < 8 || rect.width > 42 || rect.height < 8 || rect.height > 42) continue;
+
+      let validBarCount = 0;
       let activeBars = 0;
+      const heights: number[] = [];
+
       for (const child of Array.from(container.children)) {
         const el = child as HTMLElement;
+        const cRect = el.getBoundingClientRect();
+        // Genuine Meet equalizer bars are thin vertical pills (1.5px..7px wide)
+        if (cRect.width < 1.5 || cRect.width > 7 || cRect.height < 1.5 || cRect.height > 26) {
+          break;
+        }
+        validBarCount += 1;
+        heights.push(cRect.height);
+
         const style = view.getComputedStyle(el);
-        const childHeight = parseFloat(style.height);
         const hasScaleTransform =
           style.transform !== 'none' && style.transform !== 'matrix(1, 0, 0, 1, 0, 0)';
-        if (childHeight > 6 || hasScaleTransform) {
+        if (cRect.height >= 7.5 || hasScaleTransform) {
           activeBars += 1;
         }
       }
-      if (activeBars >= 2) {
-        return true;
+
+      if (validBarCount === 3) {
+        const maxH = Math.max(...heights);
+        const minH = Math.min(...heights);
+        if (activeBars >= 1 && (maxH >= 8 || maxH - minH >= 2.5)) {
+          return true;
+        }
       }
     }
 
     // 3. Google Meet active-speaker outline / border / box-shadow highlight ring
-    // Check tileEl and direct overlay children (Meet renders speaking borders on an inner overlay)
+    //    (Never treat static dark-teal camera-off avatar backgrounds as speaking!)
     const ringCandidates: HTMLElement[] = [
       tileEl,
-      ...Array.from(tileEl.children).slice(0, 4).filter((c): c is HTMLElement => c instanceof HTMLElement),
+      ...Array.from(tileEl.children)
+        .slice(0, 4)
+        .filter((c): c is HTMLElement => c instanceof HTMLElement),
     ];
     for (const node of ringCandidates) {
       const style = view.getComputedStyle(node);
       const borderWidth = parseFloat(style.borderTopWidth) || parseFloat(style.outlineWidth) || 0;
-      if (borderWidth >= 1.5 && hasActiveSpeakerAccentColor(`${style.borderColor} ${style.outlineColor}`)) {
+      if (borderWidth >= 2 && hasActiveSpeakerAccentColor(`${style.borderColor} ${style.outlineColor}`)) {
         return true;
       }
       if (style.boxShadow && style.boxShadow !== 'none' && hasActiveSpeakerAccentColor(style.boxShadow)) {
-        return true;
-      }
-      // Check distinct solid teal/blue active tile background accent used in PiP mode
-      const rgb = parseRgbChannels(style.backgroundColor);
-      if (rgb && rgb[1] > 80 && rgb[2] > 70 && rgb[1] - rgb[0] > 35 && node === tileEl) {
         return true;
       }
     }

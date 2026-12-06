@@ -892,6 +892,37 @@
   flex-shrink: 0;
 }
 
+.mic-state-label {
+  font-size: var(--md-sys-typescale-label-small-size);
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+  flex-shrink: 0;
+}
+
+.live-waveform {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 18px;
+  padding-left: 4px;
+  flex-shrink: 0;
+}
+
+.live-waveform-bar {
+  width: 3px;
+  min-height: 4px;
+  max-height: 18px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background-color: var(--md-sys-color-outline);
+  transition:
+    height 55ms linear,
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.live-waveform--active .live-waveform-bar {
+  background-color: var(--md-sys-color-primary);
+}
+
 .detected-speakers-row {
   display: flex;
   flex-direction: column;

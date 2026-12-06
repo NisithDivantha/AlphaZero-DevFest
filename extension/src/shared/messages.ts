@@ -93,6 +93,7 @@ export interface RecordingStatusSnapshot {
   detectedSpeakers: string[];
   isOverlap: boolean;
   localUserName: string | null;
+  localUserMuted?: boolean;
   isOnMeetTab?: boolean;
 }
 
@@ -160,6 +161,7 @@ export type ContentToBackgroundMessage =
       speakers: string[];
       isOverlap: boolean;
       localUserName?: string;
+      localUserMuted?: boolean;
       participants?: string[];
     };
 
@@ -220,6 +222,7 @@ export type BackgroundToSidePanelMessage =
       speakers: string[];
       isOverlap: boolean;
       localUserName?: string;
+      localUserMuted?: boolean;
       participants?: string[];
     }
   | {

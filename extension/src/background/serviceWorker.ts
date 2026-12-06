@@ -32,6 +32,7 @@ interface StoredSessionState {
   detectedSpeakers: string[];
   isOverlap: boolean;
   localUserName: string | null;
+  localUserMuted: boolean;
 }
 
 const DEFAULT_SESSION_STATE: StoredSessionState = {
@@ -45,6 +46,7 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   detectedSpeakers: [],
   isOverlap: false,
   localUserName: null,
+  localUserMuted: false,
 };
 
 function mergeSpeakerNames(...lists: Array<Array<string | null | undefined> | undefined>): string[] {
@@ -528,6 +530,7 @@ chrome.runtime.onMessage.addListener(
             detectedSpeakers: current.detectedSpeakers,
             isOverlap: current.isOverlap,
             localUserName: current.localUserName,
+            localUserMuted: current.localUserMuted,
             isOnMeetTab,
           };
           sendResponse(snapshot);
@@ -590,6 +593,9 @@ chrome.runtime.onMessage.addListener(
             detectedSpeakers,
             isOverlap: message.isOverlap,
             ...(message.localUserName ? { localUserName: message.localUserName } : {}),
+            ...(message.localUserMuted !== undefined
+              ? { localUserMuted: message.localUserMuted }
+              : {}),
           });
           broadcastToSidePanel({ type: 'MEET_TAB_STATUS', isOnMeetTab: true });
           broadcastToSidePanel({
@@ -597,6 +603,7 @@ chrome.runtime.onMessage.addListener(
             speakers: message.speakers,
             isOverlap: message.isOverlap,
             localUserName: message.localUserName,
+            localUserMuted: message.localUserMuted,
             participants: detectedSpeakers,
           });
         })();
