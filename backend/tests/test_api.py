@@ -18,7 +18,7 @@ from app.models.schemas import (
     TrackType,
     TranscriptSegment,
 )
-from app.services.gemini_service import build_markdown_report
+from app.services.gemini_service import build_markdown_report, sanitize_sinhala_english_text
 from app.services.session_store import SessionStore
 
 
@@ -355,3 +355,19 @@ def test_finalize_with_demo_audio_upload_and_missing_session_404(
 
     missing_resp = client.post("/api/sessions/does-not-exist/pulse")
     assert missing_resp.status_code == 404
+
+
+def test_sanitize_sinhala_english_text_blocks_other_scripts() -> None:
+    bilingual = "අපි ශ්‍රී ලංකාවේ DevFest backend deployment එක Friday 5 PM වලට push කරමු!"
+    assert sanitize_sinhala_english_text(bilingual) == bilingual
+
+    # Pure foreign-script hallucinations (Tamil / Hindi / Chinese) should be dropped
+    assert sanitize_sinhala_english_text("வணக்கம் நண்பர்களே") == ""
+    assert sanitize_sinhala_english_text("नमस्ते दोस्तों") == ""
+    assert sanitize_sinhala_english_text("你好世界") == ""
+
+    # Stray foreign-script tokens mixed into valid bilingual speech should be stripped
+    assert (
+        sanitize_sinhala_english_text("We will deploy Friday வணக்கம் to Cloud Run.")
+        == "We will deploy Friday to Cloud Run."
+    )

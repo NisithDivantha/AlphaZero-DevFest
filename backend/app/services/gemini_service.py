@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -70,6 +71,11 @@ emit separate utterances in chronological order with `is_overlap=true` and list 
 simultaneous speakers in `overlap_speakers`.
 7. Map remote speakers to the exact participant names provided in the DOM Speaker Timeline \
 when timestamps align.
+8. STRICT LANGUAGE & SCRIPT CONSTRAINT: ONLY Sinhala (Sinhala Unicode script U+0D80–U+0DFF) \
+and English (Latin script) are spoken in this meeting. NEVER output Tamil, Hindi/Devanagari, \
+Malayalam, Telugu, Arabic, Chinese, Japanese, Korean, or any other language or script. \
+If unclear audio resembles another language, interpret it strictly within Sri Lankan \
+Sinhala/English context, or omit the utterance if unintelligible.
 """
 
 FACILITATOR_SYSTEM_PROMPT = """\
@@ -111,13 +117,47 @@ You are finalizing a bilingual English / Sinhala / code-switched Google Meet ses
 TASKS:
 1. Produce a clean, accurate, speaker-attributed `clean_transcript` aligned with the \
 provided DOM Speaker Timeline. NEVER translate Sinhala to English; preserve Sinhala \
-words in Sinhala Unicode script and English technical terms verbatim. Tag simultaneous \
-interruptions with `is_overlap=true` and `overlap_speakers`.
+words in Sinhala Unicode script and English technical terms verbatim. ONLY output \
+Sinhala (U+0D80–U+0DFF) and English (Latin script) — NEVER include Tamil, Hindi, \
+Malayalam, or any other language or script. Tag simultaneous interruptions with \
+`is_overlap=true` and `overlap_speakers`.
 2. Produce a comprehensive `facilitator` summary (`executive_summary`, `decisions`, \
 `open_questions`, `action_items`, `agenda_updates`, `language_mix`).
 3. Draft a polished, ready-to-send `follow_up_email` summarizing key decisions, \
 open questions, and action items with owners and deadlines.
 """
+
+
+_DISALLOWED_SCRIPT_RE = re.compile(
+    r"[^\u0009\u000A\u000D\u0020-\u007E\u00A0-\u00FF\u0D80-\u0DFF\u2000-\u206F]"
+)
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def sanitize_sinhala_english_text(text: str) -> str:
+    """Ensure transcript text contains only Sinhala Unicode, English/Latin, and punctuation.
+
+    Preserves Sinhala ZWJ/ZWNJ (U+200C/U+200D) required for conjuncts like ශ්‍රී and ක්‍ර.
+    Drops the entire utterance if >= 40% of non-whitespace characters belong to other scripts
+    (e.g. Tamil, Hindi, Malayalam, CJK hallucinations on noisy audio).
+    """
+    stripped = text.strip()
+    if not stripped:
+        return ""
+
+    non_ws = [ch for ch in stripped if not ch.isspace()]
+    if not non_ws:
+        return ""
+
+    disallowed_count = sum(1 for ch in non_ws if _DISALLOWED_SCRIPT_RE.match(ch))
+    if disallowed_count == 0:
+        return stripped
+
+    if disallowed_count / len(non_ws) >= 0.4:
+        return ""
+
+    cleaned = _DISALLOWED_SCRIPT_RE.sub("", stripped)
+    return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
 
 
 def format_timestamp(seconds: float) -> str:
@@ -394,7 +434,7 @@ class GeminiService:
 
         segments: list[TranscriptSegment] = []
         for raw_seg in parsed.segments:
-            cleaned_text = raw_seg.text.strip()
+            cleaned_text = sanitize_sinhala_english_text(raw_seg.text)
             if not cleaned_text:
                 continue
 
@@ -656,7 +696,12 @@ class GeminiService:
                 except OSError:
                     logger.warning("Failed to remove local temp audio file: %s", tmp_path)
 
-        clean_transcript = parsed.clean_transcript or list(transcript)
+        raw_clean = parsed.clean_transcript or list(transcript)
+        clean_transcript: list[TranscriptSegment] = []
+        for seg in raw_clean:
+            sanitized = sanitize_sinhala_english_text(seg.text)
+            if sanitized:
+                clean_transcript.append(seg.model_copy(update={"text": sanitized}))
         final_title = parsed.title.strip() or title
         markdown_export = build_markdown_report(
             title=final_title,
