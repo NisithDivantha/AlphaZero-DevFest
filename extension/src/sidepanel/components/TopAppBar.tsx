@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { memo, useEffect, useState, type ReactElement } from 'react';
 import facilitatorLogoUrl from '../../assets/facilitator-logo.svg';
 import type { RecordingState } from '../../shared/messages';
 import { DarkModeIcon, LightModeIcon } from './Icons';
@@ -7,7 +7,7 @@ interface TopAppBarProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   recordingState: RecordingState;
-  elapsedSec: number;
+  startedAtMs: number | null;
   backendOnline: boolean;
 }
 
@@ -18,13 +18,29 @@ function formatTimer(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function TopAppBar({
+export const TopAppBar = memo(function TopAppBar({
   theme,
   onToggleTheme,
   recordingState,
-  elapsedSec,
+  startedAtMs,
   backendOnline,
 }: TopAppBarProps): ReactElement {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  // Isolated 1-second timer so only TopAppBar re-renders while ticking
+  useEffect(() => {
+    if (recordingState !== 'recording' || !startedAtMs) {
+      if (recordingState === 'idle') setElapsedSec(0);
+      return;
+    }
+    const updateElapsed = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [recordingState, startedAtMs]);
+
   return (
     <header className="top-app-bar">
       <div className="top-app-bar-row">
@@ -79,4 +95,4 @@ export function TopAppBar({
       </div>
     </header>
   );
-}
+});

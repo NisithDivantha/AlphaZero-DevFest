@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import type {
   AgendaItem,
   FacilitatorPulse,
@@ -29,7 +29,7 @@ interface FacilitatorTabProps {
   onRefreshPulse: () => void;
   isRefreshingPulse: boolean;
   isRecording: boolean;
-  nextPulseInSec: number | null;
+  nextPulseAtMs: number | null;
   lastPulseAtMs: number | null;
   canRefresh: boolean;
   onCopyMarkdown: () => void;
@@ -54,7 +54,7 @@ export function FacilitatorTab({
   onRefreshPulse,
   isRefreshingPulse,
   isRecording,
-  nextPulseInSec,
+  nextPulseAtMs,
   lastPulseAtMs,
   canRefresh,
   onCopyMarkdown,
@@ -63,6 +63,21 @@ export function FacilitatorTab({
   hasExportableContent,
   isLocked,
 }: FacilitatorTabProps): ReactElement {
+  const [nextPulseInSec, setNextPulseInSec] = useState<number | null>(null);
+
+  // Isolated 1-second pulse countdown so only FacilitatorTab ticks while mounted
+  useEffect(() => {
+    if (!isRecording || !nextPulseAtMs) {
+      setNextPulseInSec(null);
+      return;
+    }
+    const updateCountdown = () => {
+      setNextPulseInSec(Math.max(0, Math.ceil((nextPulseAtMs - Date.now()) / 1000)));
+    };
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRecording, nextPulseAtMs]);
   const effectiveAgenda =
     pulse && pulse.agenda_updates.length > 0 ? pulse.agenda_updates : agendaItems;
 

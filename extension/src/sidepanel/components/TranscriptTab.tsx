@@ -9,7 +9,7 @@ import {
 } from "react";
 import facilitatorLogoUrl from "../../assets/facilitator-logo.svg";
 import type { AskCitation, InsightLanguage, TranscriptSegment } from "../../shared/messages";
-import type { LocalMicMeterState } from "../hooks/useLocalMicMeter";
+import type { LocalMicMeterState, MicLevels } from "../hooks/useLocalMicMeter";
 import {
   AddIcon,
   CloseIcon,
@@ -172,6 +172,34 @@ function findMatchingBubbleId(
     }
   }
   return bestAny?.id ?? null;
+}
+
+function LocalMicWaveform({
+  micMeter,
+  active,
+}: {
+  micMeter: LocalMicMeterState;
+  active: boolean;
+}): ReactElement {
+  const [levels, setLevels] = useState<MicLevels>(() => micMeter.getLevels());
+
+  useEffect(() => micMeter.subscribeLevels(setLevels), [micMeter]);
+
+  return (
+    <span
+      className={`live-waveform${active ? " live-waveform--active" : ""}`}
+      aria-label="Live microphone audio level"
+      title="Microphone active"
+    >
+      {levels.map((level, idx) => (
+        <span
+          key={idx}
+          className="live-waveform-bar"
+          style={{ height: `${Math.round(4 + level * 14)}px` }}
+        />
+      ))}
+    </span>
+  );
 }
 
 export function TranscriptTab({
@@ -401,19 +429,7 @@ export function TranscriptTab({
             </span>
           )}
           {!localUserMuted && micMeter.isSpeaking ? (
-            <span
-              className="live-waveform live-waveform--active"
-              aria-label="Live microphone audio level"
-              title="Microphone active"
-            >
-              {micMeter.levels.map((level, idx) => (
-                <span
-                  key={idx}
-                  className="live-waveform-bar"
-                  style={{ height: `${Math.round(4 + level * 14)}px` }}
-                />
-              ))}
-            </span>
+            <LocalMicWaveform micMeter={micMeter} active />
           ) : hasRemoteSpeaker ? (
             <span
               className="live-waveform live-waveform--active live-waveform--remote"
@@ -429,21 +445,7 @@ export function TranscriptTab({
           ) : localUserMuted ? (
             <span className="mic-state-label">Muted</span>
           ) : (
-            micMeter.isActive && (
-              <span
-                className="live-waveform"
-                aria-label="Live microphone audio level"
-                title="Microphone active"
-              >
-                {micMeter.levels.map((level, idx) => (
-                  <span
-                    key={idx}
-                    className="live-waveform-bar"
-                    style={{ height: `${Math.round(4 + level * 14)}px` }}
-                  />
-                ))}
-              </span>
-            )
+            micMeter.isActive && <LocalMicWaveform micMeter={micMeter} active={false} />
           )}
         </div>
       )}

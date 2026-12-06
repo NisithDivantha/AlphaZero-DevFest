@@ -1,15 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+export type MicLevels = [number, number, number, number, number];
+export type MicLevelsListener = (levels: MicLevels) => void;
 
 export interface LocalMicMeterState {
-  /** Normalized 0..1 amplitude levels for 5 live waveform pill bars. */
-  levels: [number, number, number, number, number];
-  /** True when live microphone audio crosses the voice activity threshold. */
+  /** True when live microphone audio crosses the adaptive voice activity threshold. */
   isSpeaking: boolean;
   /** True when the live microphone stream is actively being monitored. */
   isActive: boolean;
+  /** Subscribe directly to ~26 fps 5-band waveform levels without re-rendering parent trees. */
+  subscribeLevels: (listener: MicLevelsListener) => () => void;
+  /** Synchronously read the latest 5-band waveform levels. */
+  getLevels: () => MicLevels;
 }
 
-const IDLE_LEVELS: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+const IDLE_LEVELS: MicLevels = [0, 0, 0, 0, 0];
 const BASE_RMS_SPEECH_THRESHOLD = 0.022;
 const MAX_ADAPTIVE_NOISE_FLOOR_RMS = 0.055;
 const HOLD_MS = 450;
@@ -20,21 +25,42 @@ const FRAME_INTERVAL_MS = 38; // ~26 fps smooth waveform
  * and reliable local voice-activity detection while the user is unmuted in Meet.
  * Includes an 85 Hz high-pass filter and adaptive ambient noise-floor calibration
  * so steady background noise (fans, AC, room hum) does not trigger false speaking.
- * Never routes audio to audioContext.destination and immediately releases tracks when muted.
+ *
+ * Emits 26 fps bar levels via a direct subscriber channel so only the waveform
+ * bars re-render at 26 fps while the parent component only updates on boolean
+ * speaking/active transitions.
  */
 export function useLocalMicMeter(
   enabled: boolean,
   noiseReductionEnabled = true,
 ): LocalMicMeterState {
-  const [state, setState] = useState<LocalMicMeterState>({
-    levels: IDLE_LEVELS,
-    isSpeaking: false,
-    isActive: false,
-  });
+  const [activity, setActivity] = useState({ isSpeaking: false, isActive: false });
+  const latestLevelsRef = useRef<MicLevels>(IDLE_LEVELS);
+  const listenersRef = useRef<Set<MicLevelsListener>>(new Set());
+
+  const publishLevels = useCallback((next: MicLevels) => {
+    latestLevelsRef.current = next;
+    for (const listener of listenersRef.current) {
+      listener(next);
+    }
+  }, []);
+
+  const subscribeLevels = useCallback((listener: MicLevelsListener) => {
+    listenersRef.current.add(listener);
+    listener(latestLevelsRef.current);
+    return () => {
+      listenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const getLevels = useCallback(() => latestLevelsRef.current, []);
 
   useEffect(() => {
     if (!enabled) {
-      setState({ levels: IDLE_LEVELS, isSpeaking: false, isActive: false });
+      publishLevels(IDLE_LEVELS);
+      setActivity((prev) =>
+        !prev.isSpeaking && !prev.isActive ? prev : { isSpeaking: false, isActive: false },
+      );
       return;
     }
 
@@ -45,10 +71,9 @@ export function useLocalMicMeter(
     let lastFrameMs = 0;
     let lastVoiceMs = 0;
 
-    // Adaptive ambient noise-floor state (tracks steady background noise smoothly)
     let noiseFloorRms = 0.008;
     let noiseFloorInitialized = false;
-    const noiseFloorBands: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    const noiseFloorBands: MicLevels = [0, 0, 0, 0, 0];
 
     const cleanup = () => {
       if (rafId !== null) {
@@ -145,7 +170,7 @@ export function useLocalMicMeter(
               count += 1;
             }
             return count > 0 ? sum / count / 255 : 0;
-          }) as [number, number, number, number, number];
+          }) as MicLevels;
 
           // Adapt ambient noise floor smoothly during non-speech frames
           if (noiseReductionEnabled) {
@@ -186,13 +211,11 @@ export function useLocalMicMeter(
             const cleanBand = noiseReductionEnabled
               ? Math.max(0, avg - noiseFloorBands[idx] * 1.15)
               : avg;
-            // Blend slight excess RMS lift so soft speech moves smoothly without noisy jitter
             const boosted = Math.min(1, cleanBand * 1.55 + excessRms * 1.65);
             return boosted < 0.05 ? 0 : Number(boosted.toFixed(2));
-          }) as [number, number, number, number, number];
+          }) as MicLevels;
 
-          // Symmetrize visual energy slightly toward the center pill for natural voice feel
-          const shaped: [number, number, number, number, number] = [
+          const shaped: MicLevels = [
             Number(Math.min(1, rawLevels[0] * 0.85).toFixed(2)),
             rawLevels[1],
             Number(Math.min(1, Math.max(rawLevels[2], excessRms * 4.2)).toFixed(2)),
@@ -200,24 +223,28 @@ export function useLocalMicMeter(
             Number(Math.min(1, rawLevels[4] * 0.85).toFixed(2)),
           ];
 
+          publishLevels(shaped);
+
           const peakBand = Math.max(...shaped);
           if (rms >= effectiveRmsThreshold || peakBand >= 0.26) {
             lastVoiceMs = now;
           }
           const speakingNow = now - lastVoiceMs <= HOLD_MS;
 
-          setState({
-            levels: shaped,
-            isSpeaking: speakingNow,
-            isActive: true,
-          });
+          setActivity((prev) =>
+            prev.isSpeaking === speakingNow && prev.isActive
+              ? prev
+              : { isSpeaking: speakingNow, isActive: true },
+          );
         };
 
-        setState({ levels: IDLE_LEVELS, isSpeaking: false, isActive: true });
+        publishLevels(IDLE_LEVELS);
+        setActivity({ isSpeaking: false, isActive: true });
         rafId = window.requestAnimationFrame(tick);
       } catch {
         if (!cancelled) {
-          setState({ levels: IDLE_LEVELS, isSpeaking: false, isActive: false });
+          publishLevels(IDLE_LEVELS);
+          setActivity({ isSpeaking: false, isActive: false });
         }
       }
     })();
@@ -226,7 +253,15 @@ export function useLocalMicMeter(
       cancelled = true;
       cleanup();
     };
-  }, [enabled, noiseReductionEnabled]);
+  }, [enabled, noiseReductionEnabled, publishLevels]);
 
-  return state;
+  return useMemo(
+    () => ({
+      isSpeaking: activity.isSpeaking,
+      isActive: activity.isActive,
+      subscribeLevels,
+      getLevels,
+    }),
+    [activity.isActive, activity.isSpeaking, getLevels, subscribeLevels],
+  );
 }
