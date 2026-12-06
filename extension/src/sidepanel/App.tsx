@@ -189,9 +189,52 @@ export default function App(): ReactElement {
     void refreshMicPermissionState();
   }, [refreshMicPermissionState]);
 
-  const openMicPermissionTab = useCallback(() => {
-    const url = chrome.runtime.getURL('src/permissions/micPermission.html');
-    void chrome.tabs.create({ url });
+  const openMicPermissionTab = useCallback(async () => {
+    const baseUrl = chrome.runtime.getURL('src/permissions/micPermission.html');
+    let returnTab: chrome.tabs.Tab | undefined;
+
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      returnTab = activeTab;
+      if (!returnTab) {
+        const [lastFocusedTab] = await chrome.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+        returnTab = lastFocusedTab;
+      }
+    } catch {
+      // Fall back to opening the permission tab without opener context
+    }
+
+    if (returnTab?.url?.startsWith(baseUrl)) {
+      showSnackbar('Click "Allow" in this tab to enable your local microphone.');
+      return;
+    }
+
+    const targetUrl = new URL(baseUrl);
+    if (returnTab?.id !== undefined) {
+      targetUrl.searchParams.set('returnTabId', String(returnTab.id));
+    }
+    if (returnTab?.windowId !== undefined) {
+      targetUrl.searchParams.set('returnWindowId', String(returnTab.windowId));
+    }
+
+    const createProperties: chrome.tabs.CreateProperties = {
+      url: targetUrl.toString(),
+      active: true,
+    };
+    if (returnTab?.windowId !== undefined) {
+      createProperties.windowId = returnTab.windowId;
+    }
+    if (returnTab?.id !== undefined) {
+      createProperties.openerTabId = returnTab.id;
+    }
+    if (returnTab?.index !== undefined) {
+      createProperties.index = returnTab.index + 1;
+    }
+
+    await chrome.tabs.create(createProperties);
     showSnackbar('Click "Allow" in the opened tab to enable your local microphone.');
   }, [showSnackbar]);
 
@@ -212,10 +255,17 @@ export default function App(): ReactElement {
     } catch {
       // Chrome suppresses getUserMedia prompts inside offscreen & some side panels;
       // open our one-time extension permission tab so Chrome shows the native Allow dialog.
-      openMicPermissionTab();
+      await openMicPermissionTab();
       return false;
     }
   }, [openMicPermissionTab, refreshMicPermissionState]);
+
+  const handleEnableMicClick = useCallback(async () => {
+    const granted = await ensureMicPermissionBeforeRecording();
+    if (granted) {
+      showSnackbar('Microphone enabled! Your voice will be captured on its own local track.');
+    }
+  }, [ensureMicPermissionBeforeRecording, showSnackbar]);
 
   // Listen for relayed messages from service worker
   useEffect(() => {
@@ -709,7 +759,7 @@ export default function App(): ReactElement {
             <button
               type="button"
               className="m3-btn m3-btn--outlined m3-btn--compact"
-              onClick={openMicPermissionTab}
+              onClick={() => void handleEnableMicClick()}
             >
               Enable Mic
             </button>
