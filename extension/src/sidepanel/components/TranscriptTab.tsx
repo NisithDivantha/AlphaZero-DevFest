@@ -464,6 +464,11 @@ export function TranscriptTab({
                 </div>
               </div>
 
+              <p className="meet-layout-tip">
+                For the best speaker compatibility, switch Google Meet to <strong>Sidebar</strong>{" "}
+                layout (More options → Change layout → Sidebar).
+              </p>
+
               <div className="setup-guide-footer">
                 <button
                   type="button"
@@ -497,6 +502,11 @@ export function TranscriptTab({
                     : "Click Start Facilitator below when you are ready."}
                 </p>
               </div>
+              <p className="meet-layout-tip">
+                For the best speaker compatibility, switch Google Meet to <strong>Sidebar</strong>{" "}
+                layout (More options → Change layout → Sidebar).
+              </p>
+
               <button
                 type="button"
                 className="m3-btn m3-btn--outlined m3-btn--compact onboarding-edit-btn"
