@@ -1,6 +1,491 @@
 /**
  * Manifest V3 Service Worker for Bilingual Google Meet AI Facilitator.
- * Full orchestration implemented in Milestone 4.
+ *
+ * Manages Side Panel behavior, chrome.tabCapture stream acquisition, offscreen
+ * document lifecycle, state locking in chrome.storage.session, and typed message
+ * routing across Side Panel, Offscreen Audio Recorder, and Meet DOM Observer.
  */
 
-void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+import type {
+  BackgroundToContentMessage,
+  BackgroundToOffscreenMessage,
+  BackgroundToSidePanelMessage,
+  ExtensionMessage,
+  InsightLanguage,
+  RecordingState,
+  RecordingStatusSnapshot,
+  StartRecordingResponse,
+  StopRecordingResponse,
+} from '../shared/messages';
+
+const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
+const SESSION_STORAGE_KEY = 'facilitatorRecordingSession';
+
+interface StoredSessionState {
+  state: RecordingState;
+  sessionId: string | null;
+  apiBaseUrl: string;
+  targetTabId: number | null;
+  startedAtMs: number | null;
+  micEnabled: boolean;
+  activeSpeakers: string[];
+  isOverlap: boolean;
+  localUserName: string | null;
+}
+
+const DEFAULT_SESSION_STATE: StoredSessionState = {
+  state: 'idle',
+  sessionId: null,
+  apiBaseUrl: 'http://localhost:8000',
+  targetTabId: null,
+  startedAtMs: null,
+  micEnabled: false,
+  activeSpeakers: [],
+  isOverlap: false,
+  localUserName: null,
+};
+
+// Configure side panel to open directly when the extension icon is clicked.
+void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+
+chrome.runtime.onInstalled.addListener(() => {
+  void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+});
+
+async function getSessionState(): Promise<StoredSessionState> {
+  const result = await chrome.storage.session.get(SESSION_STORAGE_KEY);
+  const stored = result[SESSION_STORAGE_KEY] as Partial<StoredSessionState> | undefined;
+  return { ...DEFAULT_SESSION_STATE, ...stored };
+}
+
+async function setSessionState(patch: Partial<StoredSessionState>): Promise<StoredSessionState> {
+  const current = await getSessionState();
+  const next: StoredSessionState = { ...current, ...patch };
+  await chrome.storage.session.set({ [SESSION_STORAGE_KEY]: next });
+  return next;
+}
+
+function broadcastToSidePanel(message: BackgroundToSidePanelMessage): void {
+  void chrome.runtime.sendMessage(message).catch(() => {
+    // Side panel may be temporarily closed; ignore disconnected receiver
+  });
+}
+
+async function hasOffscreenDocument(): Promise<boolean> {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+    documentUrls: [offscreenUrl],
+  });
+  return contexts.length > 0;
+}
+
+async function ensureOffscreenDocument(): Promise<void> {
+  if (await hasOffscreenDocument()) {
+    return;
+  }
+  await chrome.offscreen.createDocument({
+    url: OFFSCREEN_DOCUMENT_PATH,
+    reasons: [chrome.offscreen.Reason.USER_MEDIA],
+    justification:
+      'Capture Google Meet tab audio and local microphone as two separate streams for live bilingual transcription.',
+  });
+}
+
+async function closeOffscreenDocumentIfOpen(): Promise<void> {
+  if (await hasOffscreenDocument()) {
+    try {
+      await chrome.offscreen.closeDocument();
+    } catch {
+      // Ignore if already closed
+    }
+  }
+}
+
+async function sendToMeetTab(tabId: number, message: BackgroundToContentMessage): Promise<void> {
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+  } catch {
+    // Content script may not be loaded on older Meet tabs opened prior to extension reload
+  }
+}
+
+async function updateActionBadge(state: RecordingState): Promise<void> {
+  if (state === 'recording') {
+    await chrome.action.setBadgeText({ text: 'REC' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#D93025' });
+  } else if (state === 'finalizing' || state === 'starting') {
+    await chrome.action.setBadgeText({ text: '...' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#0B57D0' });
+  } else {
+    await chrome.action.setBadgeText({ text: '' });
+  }
+}
+
+function getTabMediaStreamId(targetTabId: number): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId }, (streamId) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      if (!streamId) {
+        reject(new Error('Chrome did not return a tab capture stream ID.'));
+        return;
+      }
+      resolve(streamId);
+    });
+  });
+}
+
+async function handleStartRecording(
+  sessionId: string,
+  apiBaseUrl: string,
+  localSpeakerName: string,
+): Promise<StartRecordingResponse> {
+  const current = await getSessionState();
+  if (current.state !== 'idle') {
+    return {
+      ok: false,
+      code: 'ALREADY_ACTIVE',
+      error: `Recording is already ${current.state}.`,
+    };
+  }
+
+  await setSessionState({ state: 'starting' });
+  await updateActionBadge('starting');
+
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!activeTab?.id) {
+      await setSessionState({ state: 'idle' });
+      await updateActionBadge('idle');
+      return {
+        ok: false,
+        code: 'NO_ACTIVE_TAB',
+        error: 'No active browser tab found. Open a Google Meet call first.',
+      };
+    }
+
+    const tabUrl = activeTab.url ?? '';
+    if (!tabUrl.startsWith('https://meet.google.com/')) {
+      await setSessionState({ state: 'idle' });
+      await updateActionBadge('idle');
+      return {
+        ok: false,
+        code: 'NOT_MEET_TAB',
+        error:
+          'Active tab is not Google Meet. Switch to meet.google.com or use Upload Demo Audio.',
+      };
+    }
+
+    const streamId = await getTabMediaStreamId(activeTab.id);
+
+    await ensureOffscreenDocument();
+
+    const startedAtMs = Date.now();
+    await setSessionState({
+      state: 'recording',
+      sessionId,
+      apiBaseUrl,
+      targetTabId: activeTab.id,
+      startedAtMs,
+      micEnabled: true,
+      activeSpeakers: [],
+      isOverlap: false,
+    });
+
+    await sendToMeetTab(activeTab.id, {
+      type: 'CONTENT_START_OBSERVING',
+      sessionId,
+      startedAtMs,
+    });
+
+    const offscreenMsg: BackgroundToOffscreenMessage = {
+      type: 'OFFSCREEN_START_CAPTURE',
+      streamId,
+      sessionId,
+      apiBaseUrl,
+      localSpeakerName,
+      startedAtMs,
+    };
+    await chrome.runtime.sendMessage(offscreenMsg);
+
+    await updateActionBadge('recording');
+    broadcastToSidePanel({
+      type: 'RECORDING_STATE_CHANGED',
+      state: 'recording',
+      sessionId,
+      startedAtMs,
+      micEnabled: true,
+    });
+
+    return { ok: true, micEnabled: true };
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : 'Unable to start tab audio capture.';
+    await closeOffscreenDocumentIfOpen();
+    await setSessionState({
+      state: 'idle',
+      sessionId: null,
+      targetTabId: null,
+      startedAtMs: null,
+      micEnabled: false,
+      activeSpeakers: [],
+      isOverlap: false,
+    });
+    await updateActionBadge('idle');
+    broadcastToSidePanel({
+      type: 'RECORDING_STATE_CHANGED',
+      state: 'idle',
+      sessionId: null,
+      startedAtMs: null,
+      micEnabled: false,
+    });
+    return {
+      ok: false,
+      code: 'CAPTURE_START_FAILED',
+      error: message,
+    };
+  }
+}
+
+async function handleStopRecording(
+  sessionId: string,
+  apiBaseUrl: string,
+  outputLanguage: InsightLanguage,
+): Promise<StopRecordingResponse> {
+  const current = await getSessionState();
+  if (current.state === 'idle' || current.state === 'stopping' || current.state === 'finalizing') {
+    return { ok: true };
+  }
+
+  await setSessionState({ state: 'finalizing' });
+  await updateActionBadge('finalizing');
+  broadcastToSidePanel({
+    type: 'RECORDING_STATE_CHANGED',
+    state: 'finalizing',
+    sessionId: current.sessionId,
+    startedAtMs: current.startedAtMs,
+    micEnabled: current.micEnabled,
+  });
+
+  if (current.targetTabId !== null) {
+    await sendToMeetTab(current.targetTabId, { type: 'CONTENT_STOP_OBSERVING' });
+  }
+
+  try {
+    if (await hasOffscreenDocument()) {
+      const stopMsg: BackgroundToOffscreenMessage = {
+        type: 'OFFSCREEN_STOP_CAPTURE',
+        sessionId: sessionId || current.sessionId || '',
+        apiBaseUrl: apiBaseUrl || current.apiBaseUrl,
+        outputLanguage,
+      };
+      await chrome.runtime.sendMessage(stopMsg);
+    } else {
+      await resetToIdle();
+    }
+    return { ok: true };
+  } catch (error) {
+    await resetToIdle();
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Failed to stop recording cleanly.',
+    };
+  }
+}
+
+async function resetToIdle(): Promise<void> {
+  await closeOffscreenDocumentIfOpen();
+  await setSessionState({
+    state: 'idle',
+    sessionId: null,
+    targetTabId: null,
+    startedAtMs: null,
+    micEnabled: false,
+    activeSpeakers: [],
+    isOverlap: false,
+  });
+  await updateActionBadge('idle');
+  broadcastToSidePanel({
+    type: 'RECORDING_STATE_CHANGED',
+    state: 'idle',
+    sessionId: null,
+    startedAtMs: null,
+    micEnabled: false,
+  });
+}
+
+async function forwardSpeakerEventsBatch(
+  sessionId: string,
+  intervals: Array<{
+    start_sec: number;
+    end_sec: number;
+    speakers: string[];
+    is_overlap: boolean;
+  }>,
+  localUserName?: string,
+): Promise<void> {
+  const current = await getSessionState();
+  if (!current.apiBaseUrl || !sessionId || intervals.length === 0) return;
+
+  try {
+    await fetch(`${current.apiBaseUrl}/api/sessions/${sessionId}/speaker-events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        intervals,
+        local_speaker_name: localUserName ?? current.localUserName,
+      }),
+    });
+  } catch {
+    // Backend may be temporarily unreachable; keep capturing
+  }
+}
+
+chrome.runtime.onMessage.addListener(
+  (message: ExtensionMessage, _sender, sendResponse) => {
+    if (!message || typeof message !== 'object' || !('type' in message)) {
+      return;
+    }
+
+    switch (message.type) {
+      case 'START_RECORDING': {
+        void (async () => {
+          const result = await handleStartRecording(
+            message.sessionId,
+            message.apiBaseUrl,
+            message.localSpeakerName,
+          );
+          sendResponse(result);
+        })();
+        return true;
+      }
+
+      case 'STOP_RECORDING': {
+        void (async () => {
+          const result = await handleStopRecording(
+            message.sessionId,
+            message.apiBaseUrl,
+            message.outputLanguage,
+          );
+          sendResponse(result);
+        })();
+        return true;
+      }
+
+      case 'GET_RECORDING_STATUS': {
+        void (async () => {
+          const current = await getSessionState();
+          const snapshot: RecordingStatusSnapshot = {
+            state: current.state,
+            sessionId: current.sessionId,
+            startedAtMs: current.startedAtMs,
+            micEnabled: current.micEnabled,
+            activeSpeakers: current.activeSpeakers,
+            isOverlap: current.isOverlap,
+            localUserName: current.localUserName,
+          };
+          sendResponse(snapshot);
+        })();
+        return true;
+      }
+
+      case 'SPEAKER_EVENTS_BATCH': {
+        void (async () => {
+          if (message.localUserName) {
+            await setSessionState({ localUserName: message.localUserName });
+          }
+          await forwardSpeakerEventsBatch(
+            message.sessionId,
+            message.intervals,
+            message.localUserName,
+          );
+        })();
+        return;
+      }
+
+      case 'ACTIVE_SPEAKERS_LIVE': {
+        void (async () => {
+          await setSessionState({
+            activeSpeakers: message.speakers,
+            isOverlap: message.isOverlap,
+            ...(message.localUserName ? { localUserName: message.localUserName } : {}),
+          });
+          broadcastToSidePanel({
+            type: 'ACTIVE_SPEAKERS_LIVE',
+            speakers: message.speakers,
+            isOverlap: message.isOverlap,
+            localUserName: message.localUserName,
+          });
+        })();
+        return;
+      }
+
+      case 'OFFSCREEN_CAPTURE_READY': {
+        void (async () => {
+          const next = await setSessionState({ micEnabled: message.micEnabled });
+          broadcastToSidePanel({
+            type: 'RECORDING_STATE_CHANGED',
+            state: next.state,
+            sessionId: next.sessionId,
+            startedAtMs: next.startedAtMs,
+            micEnabled: message.micEnabled,
+            warning: message.warning,
+          });
+        })();
+        return;
+      }
+
+      case 'TRANSCRIPT_SEGMENTS_RECEIVED': {
+        broadcastToSidePanel({
+          type: 'TRANSCRIPT_SEGMENTS_RECEIVED',
+          sessionId: message.sessionId,
+          segments: message.segments,
+          track: message.track,
+        });
+        return;
+      }
+
+      case 'FINALIZATION_COMPLETE': {
+        void (async () => {
+          broadcastToSidePanel({
+            type: 'FINALIZATION_COMPLETE',
+            sessionId: message.sessionId,
+            report: message.report,
+          });
+          await resetToIdle();
+        })();
+        return;
+      }
+
+      case 'EXTENSION_WARNING': {
+        broadcastToSidePanel({
+          type: 'EXTENSION_WARNING',
+          code: message.code,
+          message: message.message,
+        });
+        return;
+      }
+
+      case 'EXTENSION_ERROR': {
+        void (async () => {
+          broadcastToSidePanel({
+            type: 'EXTENSION_ERROR',
+            code: message.code,
+            message: message.message,
+            recoverable: message.recoverable,
+          });
+          if (!message.recoverable) {
+            await resetToIdle();
+          }
+        })();
+        return;
+      }
+
+      default:
+        return;
+    }
+  },
+);

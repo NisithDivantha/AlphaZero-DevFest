@@ -1,6 +1,459 @@
 /**
- * Offscreen Dual-Stream Audio Capture & Chunking Pipeline.
- * Full implementation added in Milestone 4.
+ * Offscreen Dual-Stream Audio Capture & 15-Second Chunking Pipeline.
+ *
+ * Architectural invariants:
+ * 1. NEVER mix local mic and remote Meet tab into a single mono stream.
+ *    Each stream runs its own independent MediaRecorder loop ("local" and "remote").
+ * 2. ALWAYS route the captured Google Meet tab stream to audioContext.destination
+ *    so the user continues hearing the meeting normally.
+ * 3. Slice standalone 15-second WebM/Opus chunks (each with a complete EBML header)
+ *    for live transcription while simultaneously accumulating full recordings for
+ *    post-meeting finalization via the Gemini File API.
  */
 
-export {};
+import type {
+  BackgroundToOffscreenMessage,
+  FinalMeetingReport,
+  InsightLanguage,
+  OffscreenToBackgroundMessage,
+  TrackType,
+  TranscriptSegment,
+} from '../shared/messages';
+
+const CHUNK_DURATION_MS = 15_000;
+const PREFERRED_MIME_TYPES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+];
+
+function selectSupportedMimeType(): string {
+  for (const mime of PREFERRED_MIME_TYPES) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return 'audio/webm';
+}
+
+function sendToBackground(message: OffscreenToBackgroundMessage): void {
+  void chrome.runtime.sendMessage(message).catch(() => {
+    // Service worker may momentarily restart; ignore
+  });
+}
+
+/**
+ * Manages a single audio track ("local" or "remote") with:
+ * - A 15-second stop/restart MediaRecorder so every uploaded chunk is a valid standalone WebM file.
+ * - A continuous MediaRecorder on the same MediaStream to retain full-session audio for finalization.
+ */
+class IndependentTrackRecorder {
+  public readonly track: TrackType;
+  private readonly stream: MediaStream;
+  private readonly sessionId: string;
+  private readonly apiBaseUrl: string;
+  private readonly startedAtMs: number;
+  private readonly mimeType: string;
+
+  private isRunning = false;
+  private chunkRecorder: MediaRecorder | null = null;
+  private chunkTimer: number | null = null;
+  private fullRecorder: MediaRecorder | null = null;
+  private fullBlobs: Blob[] = [];
+  private inFlightUploads = new Set<Promise<void>>();
+
+  constructor(params: {
+    track: TrackType;
+    stream: MediaStream;
+    sessionId: string;
+    apiBaseUrl: string;
+    startedAtMs: number;
+  }) {
+    this.track = params.track;
+    this.stream = params.stream;
+    this.sessionId = params.sessionId;
+    this.apiBaseUrl = params.apiBaseUrl;
+    this.startedAtMs = params.startedAtMs;
+    this.mimeType = selectSupportedMimeType();
+  }
+
+  public start(): void {
+    this.isRunning = true;
+    this.fullBlobs = [];
+
+    // Continuous recorder for clean full-session archive
+    this.fullRecorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
+    this.fullRecorder.ondataavailable = (event: BlobEvent) => {
+      if (event.data && event.data.size > 0) {
+        this.fullBlobs.push(event.data);
+      }
+    };
+    this.fullRecorder.start(5000);
+
+    // Independent standalone 15-second chunk loop
+    this.startNextChunkSlice();
+  }
+
+  private startNextChunkSlice(): void {
+    if (!this.isRunning) return;
+
+    const chunkStartSec = Math.max(
+      0,
+      Number(((Date.now() - this.startedAtMs) / 1000).toFixed(2)),
+    );
+    const sliceParts: Blob[] = [];
+
+    const recorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
+    this.chunkRecorder = recorder;
+
+    recorder.ondataavailable = (event: BlobEvent) => {
+      if (event.data && event.data.size > 0) {
+        sliceParts.push(event.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      if (sliceParts.length > 0) {
+        const chunkBlob = new Blob(sliceParts, { type: this.mimeType });
+        if (chunkBlob.size > 512) {
+          const uploadPromise = this.uploadChunk(chunkBlob, chunkStartSec);
+          this.inFlightUploads.add(uploadPromise);
+          void uploadPromise.finally(() => {
+            this.inFlightUploads.delete(uploadPromise);
+          });
+        }
+      }
+
+      if (this.isRunning) {
+        this.startNextChunkSlice();
+      }
+    };
+
+    recorder.start();
+    this.chunkTimer = window.setTimeout(() => {
+      if (recorder.state === 'recording') {
+        recorder.stop();
+      }
+    }, CHUNK_DURATION_MS);
+  }
+
+  private async uploadChunk(blob: Blob, chunkStartSec: number): Promise<void> {
+    const formData = new FormData();
+    formData.append('audio', blob, `${this.track}-${Math.round(chunkStartSec)}.webm`);
+    formData.append('track', this.track);
+    formData.append('chunk_start_sec', String(chunkStartSec));
+
+    try {
+      const response = await fetch(
+        `${this.apiBaseUrl}/api/sessions/${this.sessionId}/transcribe-chunk`,
+        {
+          method: 'POST',
+          body: formData,
+        },
+      );
+
+      if (!response.ok) {
+        const detail = await response.text().catch(() => response.statusText);
+        sendToBackground({
+          type: 'EXTENSION_WARNING',
+          code: 'CHUNK_TRANSCRIBE_FAILED',
+          message: `Chunk transcription warning (${response.status}): ${detail.slice(0, 140)}`,
+        });
+        return;
+      }
+
+      const payload = (await response.json()) as {
+        segments?: TranscriptSegment[];
+      };
+      if (payload.segments && payload.segments.length > 0) {
+        sendToBackground({
+          type: 'TRANSCRIPT_SEGMENTS_RECEIVED',
+          sessionId: this.sessionId,
+          segments: payload.segments,
+          track: this.track,
+        });
+      }
+    } catch {
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'BACKEND_UNREACHABLE',
+        message: 'Backend server unreachable at localhost:8000. Check that FastAPI is running.',
+      });
+    }
+  }
+
+  public async stopAndGetFullRecording(): Promise<Blob | null> {
+    this.isRunning = false;
+
+    if (this.chunkTimer !== null) {
+      window.clearTimeout(this.chunkTimer);
+      this.chunkTimer = null;
+    }
+
+    const stopPromises: Promise<void>[] = [];
+
+    if (this.chunkRecorder && this.chunkRecorder.state !== 'inactive') {
+      const activeChunk = this.chunkRecorder;
+      stopPromises.push(
+        new Promise<void>((resolve) => {
+          activeChunk.addEventListener('stop', () => resolve(), { once: true });
+          activeChunk.stop();
+        }),
+      );
+    }
+
+    if (this.fullRecorder && this.fullRecorder.state !== 'inactive') {
+      const activeFull = this.fullRecorder;
+      stopPromises.push(
+        new Promise<void>((resolve) => {
+          activeFull.addEventListener('stop', () => resolve(), { once: true });
+          activeFull.stop();
+        }),
+      );
+    }
+
+    await Promise.all(stopPromises);
+
+    // Wait briefly for in-flight chunk uploads before finalization
+    if (this.inFlightUploads.size > 0) {
+      await Promise.race([
+        Promise.allSettled(Array.from(this.inFlightUploads)),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
+      ]);
+    }
+
+    for (const mediaTrack of this.stream.getTracks()) {
+      mediaTrack.stop();
+    }
+
+    if (this.fullBlobs.length === 0) return null;
+    return new Blob(this.fullBlobs, { type: this.mimeType });
+  }
+}
+
+class DualStreamAudioController {
+  private audioContext: AudioContext | null = null;
+  private remoteRecorder: IndependentTrackRecorder | null = null;
+  private localRecorder: IndependentTrackRecorder | null = null;
+  private isCapturing = false;
+
+  public async startCapture(params: {
+    streamId: string;
+    sessionId: string;
+    apiBaseUrl: string;
+    startedAtMs: number;
+  }): Promise<void> {
+    if (this.isCapturing) {
+      await this.teardownStreamsOnly();
+    }
+
+    // 1. Capture Remote Google Meet Tab Audio via chromeMediaSourceId
+    const remoteConstraints = {
+      audio: {
+        mandatory: {
+          chromeMediaSource: 'tab',
+          chromeMediaSourceId: params.streamId,
+        },
+      },
+      video: false,
+    } as unknown as MediaStreamConstraints;
+
+    const remoteStream = await navigator.mediaDevices.getUserMedia(remoteConstraints);
+
+    // 2. CRITICAL: Route captured Meet tab audio to audioContext.destination so the user keeps hearing the call!
+    const audioContext = new AudioContext();
+    const tabSource = audioContext.createMediaStreamSource(remoteStream);
+    tabSource.connect(audioContext.destination);
+    if (audioContext.state === 'suspended') {
+      await audioContext.resume();
+    }
+    this.audioContext = audioContext;
+
+    // 3. Start independent remote MediaRecorder loop
+    this.remoteRecorder = new IndependentTrackRecorder({
+      track: 'remote',
+      stream: remoteStream,
+      sessionId: params.sessionId,
+      apiBaseUrl: params.apiBaseUrl,
+      startedAtMs: params.startedAtMs,
+    });
+    this.remoteRecorder.start();
+
+    // 4. Capture Local User Microphone in a completely separate MediaStream (NEVER mixed to mono)
+    let micEnabled = false;
+    let micWarning: string | undefined;
+    try {
+      const localStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      this.localRecorder = new IndependentTrackRecorder({
+        track: 'local',
+        stream: localStream,
+        sessionId: params.sessionId,
+        apiBaseUrl: params.apiBaseUrl,
+        startedAtMs: params.startedAtMs,
+      });
+      this.localRecorder.start();
+      micEnabled = true;
+    } catch {
+      micEnabled = false;
+      micWarning =
+        'Microphone permission unavailable — recording remote Google Meet audio only.';
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'MIC_FALLBACK',
+        message: micWarning,
+      });
+    }
+
+    this.isCapturing = true;
+    sendToBackground({
+      type: 'OFFSCREEN_CAPTURE_READY',
+      sessionId: params.sessionId,
+      micEnabled,
+      warning: micWarning,
+    });
+  }
+
+  public async stopAndFinalize(params: {
+    sessionId: string;
+    apiBaseUrl: string;
+    outputLanguage: InsightLanguage;
+  }): Promise<void> {
+    this.isCapturing = false;
+
+    const [remoteBlob, localBlob] = await Promise.all([
+      this.remoteRecorder ? this.remoteRecorder.stopAndGetFullRecording() : Promise.resolve(null),
+      this.localRecorder ? this.localRecorder.stopAndGetFullRecording() : Promise.resolve(null),
+    ]);
+
+    this.remoteRecorder = null;
+    this.localRecorder = null;
+
+    if (this.audioContext) {
+      try {
+        await this.audioContext.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.audioContext = null;
+    }
+
+    // Finalize session on backend via Gemini File API (prefer remote full audio, fallback to local)
+    const finalAudioBlob = remoteBlob ?? localBlob;
+    const formData = new FormData();
+    formData.append('output_language', params.outputLanguage);
+    if (finalAudioBlob && finalAudioBlob.size > 0) {
+      formData.append('audio', finalAudioBlob, `meeting-${params.sessionId}.webm`);
+    }
+
+    try {
+      const response = await fetch(
+        `${params.apiBaseUrl}/api/sessions/${params.sessionId}/finalize`,
+        {
+          method: 'POST',
+          body: formData,
+        },
+      );
+
+      if (!response.ok) {
+        const detail = await response.text().catch(() => response.statusText);
+        sendToBackground({
+          type: 'EXTENSION_ERROR',
+          code: 'FINALIZE_FAILED',
+          message: `Finalization failed (${response.status}): ${detail.slice(0, 180)}`,
+          recoverable: false,
+        });
+        return;
+      }
+
+      const report = (await response.json()) as FinalMeetingReport;
+      sendToBackground({
+        type: 'FINALIZATION_COMPLETE',
+        sessionId: params.sessionId,
+        report,
+      });
+    } catch {
+      sendToBackground({
+        type: 'EXTENSION_ERROR',
+        code: 'BACKEND_OFFLINE',
+        message: 'Could not reach backend to finalize meeting report.',
+        recoverable: false,
+      });
+    }
+  }
+
+  private async teardownStreamsOnly(): Promise<void> {
+    this.isCapturing = false;
+    await Promise.all([
+      this.remoteRecorder?.stopAndGetFullRecording(),
+      this.localRecorder?.stopAndGetFullRecording(),
+    ]);
+    this.remoteRecorder = null;
+    this.localRecorder = null;
+    if (this.audioContext) {
+      try {
+        await this.audioContext.close();
+      } catch {
+        // Ignore
+      }
+      this.audioContext = null;
+    }
+  }
+}
+
+const controller = new DualStreamAudioController();
+
+chrome.runtime.onMessage.addListener(
+  (message: BackgroundToOffscreenMessage, _sender, sendResponse) => {
+    if (!message || typeof message !== 'object') return;
+
+    switch (message.type) {
+      case 'OFFSCREEN_START_CAPTURE': {
+        void (async () => {
+          try {
+            await controller.startCapture({
+              streamId: message.streamId,
+              sessionId: message.sessionId,
+              apiBaseUrl: message.apiBaseUrl,
+              startedAtMs: message.startedAtMs,
+            });
+            sendResponse({ ok: true });
+          } catch (error) {
+            const msg =
+              error instanceof Error ? error.message : 'Offscreen audio capture failed.';
+            sendToBackground({
+              type: 'EXTENSION_ERROR',
+              code: 'OFFSCREEN_CAPTURE_ERROR',
+              message: msg,
+              recoverable: false,
+            });
+            sendResponse({ ok: false, error: msg });
+          }
+        })();
+        return true;
+      }
+
+      case 'OFFSCREEN_STOP_CAPTURE': {
+        void (async () => {
+          await controller.stopAndFinalize({
+            sessionId: message.sessionId,
+            apiBaseUrl: message.apiBaseUrl,
+            outputLanguage: message.outputLanguage,
+          });
+          sendResponse({ ok: true });
+        })();
+        return true;
+      }
+
+      default:
+        return;
+    }
+  },
+);
