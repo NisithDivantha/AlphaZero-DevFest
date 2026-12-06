@@ -1,10 +1,748 @@
-import type { ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ReactElement,
+} from 'react';
+import type {
+  AgendaItem,
+  BackgroundToSidePanelMessage,
+  FacilitatorPulse,
+  FinalMeetingReport,
+  InsightLanguage,
+  RecordingState,
+  RecordingStatusSnapshot,
+  StartRecordingResponse,
+  StopRecordingResponse,
+  TranscriptSegment,
+} from '../shared/messages';
+import {
+  DEFAULT_API_BASE_URL,
+  askMeetingQuestion,
+  checkBackendHealth,
+  createSession,
+  finalizeWithDemoAudio,
+  requestFacilitatorPulse,
+  updateSessionSetup,
+} from './api/client';
+import { AskMeetingTab, type ChatMessage } from './components/AskMeetingTab';
+import { FacilitatorTab } from './components/FacilitatorTab';
+import {
+  ChatIcon,
+  ChecklistIcon,
+  MicIcon,
+  StopCircleIcon,
+  TranscriptIcon,
+  UploadAudioIcon,
+} from './components/Icons';
+import { SetupDrawer } from './components/SetupDrawer';
+import { Snackbar, type SnackbarNotice } from './components/Snackbar';
+import { TopAppBar } from './components/TopAppBar';
+import { TranscriptTab } from './components/TranscriptTab';
+import { buildFollowUpEmail, buildMarkdownExport } from './utils/exportFormatters';
+
+type ActiveTab = 'transcript' | 'facilitator' | 'ask';
+type ThemeMode = 'dark' | 'light';
+
+const THEME_STORAGE_KEY = 'facilitatorTheme';
+const PULSE_AUTO_REFRESH_MS = 60_000;
+
+function mergeTranscriptSegments(
+  existing: TranscriptSegment[],
+  incoming: TranscriptSegment[],
+): TranscriptSegment[] {
+  const byId = new Map<string, TranscriptSegment>();
+  for (const seg of existing) {
+    byId.set(seg.id, seg);
+  }
+  for (const seg of incoming) {
+    byId.set(seg.id, seg);
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => a.timestamp_sec - b.timestamp_sec || a.id.localeCompare(b.id),
+  );
+}
 
 export default function App(): ReactElement {
+  const [theme, setTheme] = useState<ThemeMode>('dark');
+  const [insightLanguage, setInsightLanguage] = useState<InsightLanguage>('Bilingual');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('transcript');
+
+  const [backendOnline, setBackendOnline] = useState(true);
+  const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const [meetingTitle, setMeetingTitle] = useState('Google Meet Session');
+  const [agendaTopics, setAgendaTopics] = useState<string[]>([]);
+  const [keywordsInput, setKeywordsInput] = useState('');
+  const [localSpeakerName, setLocalSpeakerName] = useState('You');
+
+  const [activeSpeakers, setActiveSpeakers] = useState<string[]>([]);
+  const [isLiveOverlap, setIsLiveOverlap] = useState(false);
+
+  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [pulse, setPulse] = useState<FacilitatorPulse | null>(null);
+  const [agendaItems, setAgendaItems] = useState<AgendaItem[]>([]);
+  const [finalReport, setFinalReport] = useState<FinalMeetingReport | null>(null);
+  const [isRefreshingPulse, setIsRefreshingPulse] = useState(false);
+  const [isUploadingDemo, setIsUploadingDemo] = useState(false);
+
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [isAsking, setIsAsking] = useState(false);
+
+  const [snackbar, setSnackbar] = useState<SnackbarNotice | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const snackbarTimerRef = useRef<number | null>(null);
+
+  const showSnackbar = useCallback(
+    (message: string, variant: 'default' | 'error' = 'default') => {
+      if (snackbarTimerRef.current !== null) {
+        window.clearTimeout(snackbarTimerRef.current);
+      }
+      setSnackbar({ id: Date.now(), message, variant });
+      snackbarTimerRef.current = window.setTimeout(() => {
+        setSnackbar(null);
+      }, 4500);
+    },
+    [],
+  );
+
+  // Load persisted theme preference (default Google Meet Dark)
+  useEffect(() => {
+    void (async () => {
+      try {
+        const stored = await chrome.storage.local.get(THEME_STORAGE_KEY);
+        const savedTheme = stored[THEME_STORAGE_KEY];
+        if (savedTheme === 'light' || savedTheme === 'dark') {
+          setTheme(savedTheme);
+        }
+      } catch {
+        // Ignore storage unavailable outside extension context
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      void chrome.storage.local.set({ [THEME_STORAGE_KEY]: theme });
+    } catch {
+      // Ignore outside extension context
+    }
+  }, [theme]);
+
+  // Backend health polling
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      const ok = await checkBackendHealth(DEFAULT_API_BASE_URL);
+      if (active) setBackendOnline(ok);
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // Hydrate live recording status from service worker when panel opens
+  useEffect(() => {
+    void (async () => {
+      try {
+        const status = (await chrome.runtime.sendMessage({
+          type: 'GET_RECORDING_STATUS',
+        })) as RecordingStatusSnapshot | undefined;
+        if (!status) return;
+        setRecordingState(status.state);
+        if (status.sessionId) setSessionId(status.sessionId);
+        if (status.startedAtMs) setStartedAtMs(status.startedAtMs);
+        setActiveSpeakers(status.activeSpeakers ?? []);
+        setIsLiveOverlap(Boolean(status.isOverlap));
+        if (status.localUserName) setLocalSpeakerName(status.localUserName);
+      } catch {
+        // Service worker may not be awake yet
+      }
+    })();
+  }, []);
+
+  // Listen for relayed messages from service worker
+  useEffect(() => {
+    const listener = (message: BackgroundToSidePanelMessage) => {
+      if (!message || typeof message !== 'object' || !('type' in message)) return;
+
+      switch (message.type) {
+        case 'RECORDING_STATE_CHANGED':
+          setRecordingState(message.state);
+          if (message.sessionId) setSessionId(message.sessionId);
+          setStartedAtMs(message.startedAtMs);
+          if (message.state === 'idle') {
+            setActiveSpeakers([]);
+            setIsLiveOverlap(false);
+          }
+          if (message.warning) {
+            showSnackbar(message.warning);
+          }
+          break;
+
+        case 'TRANSCRIPT_SEGMENTS_RECEIVED':
+          setSegments((prev) => mergeTranscriptSegments(prev, message.segments));
+          break;
+
+        case 'ACTIVE_SPEAKERS_LIVE':
+          setActiveSpeakers(message.speakers);
+          setIsLiveOverlap(message.isOverlap);
+          if (message.localUserName) {
+            setLocalSpeakerName(message.localUserName);
+          }
+          break;
+
+        case 'FINALIZATION_COMPLETE':
+          setFinalReport(message.report);
+          setPulse(message.report.facilitator);
+          if (message.report.clean_transcript.length > 0) {
+            setSegments(message.report.clean_transcript);
+          }
+          if (message.report.facilitator.agenda_updates.length > 0) {
+            setAgendaItems(message.report.facilitator.agenda_updates);
+          }
+          setRecordingState('idle');
+          setActiveTab('facilitator');
+          showSnackbar('Meeting finalized! Clean transcript, summary, and email are ready.');
+          break;
+
+        case 'EXTENSION_WARNING':
+          showSnackbar(message.message);
+          break;
+
+        case 'EXTENSION_ERROR':
+          showSnackbar(message.message, 'error');
+          if (!message.recoverable) {
+            setRecordingState('idle');
+          }
+          break;
+      }
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [showSnackbar]);
+
+  // Live recording timer
+  useEffect(() => {
+    if (recordingState !== 'recording' || !startedAtMs) {
+      if (recordingState === 'idle') setElapsedSec(0);
+      return;
+    }
+    const updateElapsed = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [recordingState, startedAtMs]);
+
+  const parsedKeywords = useMemo(
+    () =>
+      keywordsInput
+        .split(',')
+        .map((kw) => kw.trim())
+        .filter(Boolean),
+    [keywordsInput],
+  );
+
+  // Refresh Facilitator Pulse handler
+  const handleRefreshPulse = useCallback(
+    async (silent = false) => {
+      if (!sessionId || segments.length === 0) return;
+      setIsRefreshingPulse(true);
+      try {
+        const nextPulse = await requestFacilitatorPulse(
+          sessionId,
+          insightLanguage,
+          DEFAULT_API_BASE_URL,
+        );
+        setPulse(nextPulse);
+        if (nextPulse.agenda_updates.length > 0) {
+          setAgendaItems(nextPulse.agenda_updates);
+        }
+        if (!silent) {
+          showSnackbar(`Facilitator pulse refreshed (${insightLanguage}).`);
+        }
+      } catch (error) {
+        if (!silent) {
+          showSnackbar(
+            error instanceof Error ? error.message : 'Unable to refresh facilitator pulse.',
+            'error',
+          );
+        }
+      } finally {
+        setIsRefreshingPulse(false);
+      }
+    },
+    [insightLanguage, segments.length, sessionId, showSnackbar],
+  );
+
+  // Auto-refresh Facilitator Pulse every 60s during live recording
+  useEffect(() => {
+    if (recordingState !== 'recording' || !sessionId) return;
+    const timer = window.setInterval(() => {
+      if (segments.length > 0) {
+        void handleRefreshPulse(true);
+      }
+    }, PULSE_AUTO_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [handleRefreshPulse, recordingState, segments.length, sessionId]);
+
+  // Sync setup changes to active backend session
+  const syncSetupIfActive = useCallback(
+    (nextTitle: string, nextAgenda: string[], nextKeywords: string[]) => {
+      if (!sessionId) return;
+      void updateSessionSetup(
+        sessionId,
+        {
+          title: nextTitle,
+          agenda: nextAgenda,
+          keywords: nextKeywords,
+          localSpeakerName,
+        },
+        DEFAULT_API_BASE_URL,
+      )
+        .then((res) => setAgendaItems(res.agenda))
+        .catch(() => {});
+    },
+    [localSpeakerName, sessionId],
+  );
+
+  const handleAddAgendaTopic = (topic: string) => {
+    const next = [...agendaTopics, topic];
+    setAgendaTopics(next);
+    setAgendaItems((prev) => [
+      ...prev,
+      { id: `local-ag-${Date.now()}`, topic, covered: false, notes: null },
+    ]);
+    syncSetupIfActive(meetingTitle, next, parsedKeywords);
+  };
+
+  const handleRemoveAgendaTopic = (index: number) => {
+    const removed = agendaTopics[index];
+    const next = agendaTopics.filter((_, idx) => idx !== index);
+    setAgendaTopics(next);
+    setAgendaItems((prev) => prev.filter((item) => item.topic !== removed));
+    syncSetupIfActive(meetingTitle, next, parsedKeywords);
+  };
+
+  const handleToggleAgendaCovered = (id: string) => {
+    setAgendaItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, covered: !item.covered } : item)),
+    );
+    setPulse((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        agenda_updates: prev.agenda_updates.map((item) =>
+          item.id === id ? { ...item, covered: !item.covered } : item,
+        ),
+      };
+    });
+  };
+
+  const handleStartOrStop = async () => {
+    if (recordingState === 'recording') {
+      if (!sessionId) return;
+      const stopResp = (await chrome.runtime.sendMessage({
+        type: 'STOP_RECORDING',
+        sessionId,
+        apiBaseUrl: DEFAULT_API_BASE_URL,
+        outputLanguage: insightLanguage,
+      })) as StopRecordingResponse | undefined;
+      if (stopResp && !stopResp.ok && stopResp.error) {
+        showSnackbar(stopResp.error, 'error');
+      } else {
+        showSnackbar('Stopping capture and finalizing meeting report…');
+      }
+      return;
+    }
+
+    if (recordingState !== 'idle') return;
+
+    const healthy = await checkBackendHealth(DEFAULT_API_BASE_URL);
+    setBackendOnline(healthy);
+    if (!healthy) {
+      showSnackbar(
+        'Backend is offline. Run `uv run fastapi dev app/main.py` inside backend/.',
+        'error',
+      );
+      return;
+    }
+
+    try {
+      const created = await createSession(
+        {
+          title: meetingTitle,
+          agenda: agendaTopics,
+          keywords: parsedKeywords,
+          localSpeakerName,
+        },
+        DEFAULT_API_BASE_URL,
+      );
+
+      setSessionId(created.session_id);
+      setAgendaItems(created.agenda);
+      setSegments([]);
+      setPulse(null);
+      setFinalReport(null);
+      setChatMessages([]);
+
+      const startResp = (await chrome.runtime.sendMessage({
+        type: 'START_RECORDING',
+        sessionId: created.session_id,
+        apiBaseUrl: DEFAULT_API_BASE_URL,
+        localSpeakerName: created.local_speaker_name,
+      })) as StartRecordingResponse | undefined;
+
+      if (!startResp?.ok) {
+        showSnackbar(
+          startResp?.error ?? 'Could not start recording. Open a Google Meet tab first.',
+          'error',
+        );
+        return;
+      }
+
+      setActiveTab('transcript');
+      showSnackbar('Live dual-stream bilingual facilitator started.');
+    } catch (error) {
+      showSnackbar(
+        error instanceof Error ? error.message : 'Failed to initialize session.',
+        'error',
+      );
+    }
+  };
+
+  const handleDemoFileSelected = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    const healthy = await checkBackendHealth(DEFAULT_API_BASE_URL);
+    setBackendOnline(healthy);
+    if (!healthy) {
+      showSnackbar(
+        'Backend is offline. Start FastAPI at http://localhost:8000 before uploading demo audio.',
+        'error',
+      );
+      return;
+    }
+
+    setIsUploadingDemo(true);
+    showSnackbar(`Analyzing demo audio "${file.name}" via Gemini File API…`);
+
+    try {
+      const created = await createSession(
+        {
+          title: meetingTitle === 'Google Meet Session' ? file.name.replace(/\.[^.]+$/, '') : meetingTitle,
+          agenda: agendaTopics,
+          keywords: parsedKeywords,
+          localSpeakerName,
+        },
+        DEFAULT_API_BASE_URL,
+      );
+
+      setSessionId(created.session_id);
+      setAgendaItems(created.agenda);
+      setChatMessages([]);
+
+      const report = await finalizeWithDemoAudio(
+        created.session_id,
+        file,
+        insightLanguage,
+        created.title,
+        DEFAULT_API_BASE_URL,
+      );
+
+      setFinalReport(report);
+      setPulse(report.facilitator);
+      setSegments(report.clean_transcript);
+      if (report.facilitator.agenda_updates.length > 0) {
+        setAgendaItems(report.facilitator.agenda_updates);
+      }
+      setActiveTab('facilitator');
+      showSnackbar('Demo audio analyzed! Explore Transcript, Facilitator, and Ask Meeting.');
+    } catch (error) {
+      showSnackbar(
+        error instanceof Error ? error.message : 'Demo audio upload failed.',
+        'error',
+      );
+    } finally {
+      setIsUploadingDemo(false);
+    }
+  };
+
+  const handleAskQuestion = async (question: string) => {
+    if (!sessionId) {
+      showSnackbar('Start a meeting or upload demo audio first.', 'error');
+      return;
+    }
+
+    const userMsg: ChatMessage = {
+      id: `user-${Date.now()}`,
+      role: 'user',
+      text: question,
+    };
+    setChatMessages((prev) => [...prev, userMsg]);
+    setIsAsking(true);
+
+    try {
+      const response = await askMeetingQuestion(
+        sessionId,
+        question,
+        insightLanguage,
+        DEFAULT_API_BASE_URL,
+      );
+      const assistantMsg: ChatMessage = {
+        id: `ai-${Date.now()}`,
+        role: 'assistant',
+        text: response.answer,
+        citations: response.citations,
+        languageDetected: response.language_detected,
+      };
+      setChatMessages((prev) => [...prev, assistantMsg]);
+    } catch (error) {
+      showSnackbar(
+        error instanceof Error ? error.message : 'Could not answer question.',
+        'error',
+      );
+    } finally {
+      setIsAsking(false);
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    const md = buildMarkdownExport({
+      title: finalReport?.title ?? meetingTitle,
+      pulse,
+      agendaItems,
+      segments,
+      finalReport,
+    });
+    try {
+      await navigator.clipboard.writeText(md);
+      showSnackbar('Markdown report copied to clipboard.');
+    } catch {
+      showSnackbar('Clipboard write blocked by browser permissions.', 'error');
+    }
+  };
+
+  const handleCopyFollowUpEmail = async () => {
+    const email = buildFollowUpEmail({
+      title: finalReport?.title ?? meetingTitle,
+      pulse,
+      finalReport,
+    });
+    try {
+      await navigator.clipboard.writeText(email);
+      showSnackbar('Follow-up email copied to clipboard.');
+    } catch {
+      showSnackbar('Clipboard write blocked by browser permissions.', 'error');
+    }
+  };
+
+  const handleDownloadMarkdown = () => {
+    const md = buildMarkdownExport({
+      title: finalReport?.title ?? meetingTitle,
+      pulse,
+      agendaItems,
+      segments,
+      finalReport,
+    });
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeSlug = (finalReport?.title ?? meetingTitle)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    link.href = url;
+    link.download = `${safeSlug || 'meeting-report'}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    showSnackbar('Downloaded Markdown report (.md).');
+  };
+
+  const isBusyTransition =
+    recordingState === 'starting' ||
+    recordingState === 'stopping' ||
+    recordingState === 'finalizing' ||
+    isUploadingDemo;
+
+  const hasExportableContent = Boolean(finalReport || pulse || segments.length > 0);
+
   return (
-    <main style={{ padding: '16px' }}>
-      <h1>Meet AI Facilitator</h1>
-      <p>Bilingual English &amp; සිංහල Facilitator Side Panel scaffold ready.</p>
-    </main>
+    <div className="app-shell">
+      <TopAppBar
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        insightLanguage={insightLanguage}
+        onChangeInsightLanguage={setInsightLanguage}
+        recordingState={isUploadingDemo ? 'finalizing' : recordingState}
+        elapsedSec={elapsedSec}
+        backendOnline={backendOnline}
+      />
+
+      <section className="action-section" aria-label="Facilitator controls">
+        <div className="action-button-row">
+          <button
+            type="button"
+            className={`m3-btn ${
+              recordingState === 'recording' ? 'm3-btn--danger' : 'm3-btn--filled'
+            }`}
+            onClick={() => void handleStartOrStop()}
+            disabled={isBusyTransition}
+          >
+            {recordingState === 'recording' ? (
+              <>
+                <StopCircleIcon size={18} />
+                <span>Stop &amp; Finalize</span>
+              </>
+            ) : (
+              <>
+                <MicIcon size={18} />
+                <span>
+                  {recordingState === 'finalizing'
+                    ? 'Finalizing…'
+                    : recordingState === 'starting'
+                      ? 'Starting…'
+                      : 'Start Facilitator'}
+                </span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="m3-btn m3-btn--tonal"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={recordingState !== 'idle' || isUploadingDemo}
+            title="Test with a pre-recorded .mp3, .webm, or .wav file"
+          >
+            <UploadAudioIcon size={17} />
+            <span>{isUploadingDemo ? 'Uploading…' : 'Upload Demo'}</span>
+          </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="audio/*,.mp3,.webm,.wav,.m4a,.ogg"
+            style={{ display: 'none' }}
+            onChange={(e) => void handleDemoFileSelected(e)}
+          />
+        </div>
+
+        <SetupDrawer
+          title={meetingTitle}
+          onChangeTitle={(next) => {
+            setMeetingTitle(next);
+            syncSetupIfActive(next, agendaTopics, parsedKeywords);
+          }}
+          agendaTopics={agendaTopics}
+          onAddAgendaTopic={handleAddAgendaTopic}
+          onRemoveAgendaTopic={handleRemoveAgendaTopic}
+          keywordsInput={keywordsInput}
+          onChangeKeywordsInput={(next) => {
+            setKeywordsInput(next);
+            const kwList = next
+              .split(',')
+              .map((k) => k.trim())
+              .filter(Boolean);
+            syncSetupIfActive(meetingTitle, agendaTopics, kwList);
+          }}
+          disabled={isUploadingDemo}
+        />
+      </section>
+
+      <nav className="m3-tabs" role="tablist" aria-label="Facilitator views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'transcript'}
+          className={`m3-tab${activeTab === 'transcript' ? ' m3-tab--active' : ''}`}
+          onClick={() => setActiveTab('transcript')}
+        >
+          <TranscriptIcon size={16} />
+          <span>Transcript</span>
+          {segments.length > 0 && <span className="tab-badge">{segments.length}</span>}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'facilitator'}
+          className={`m3-tab${activeTab === 'facilitator' ? ' m3-tab--active' : ''}`}
+          onClick={() => setActiveTab('facilitator')}
+        >
+          <ChecklistIcon size={16} />
+          <span>Facilitator</span>
+          {pulse && pulse.action_items.length > 0 && (
+            <span className="tab-badge">{pulse.action_items.length}</span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'ask'}
+          className={`m3-tab${activeTab === 'ask' ? ' m3-tab--active' : ''}`}
+          onClick={() => setActiveTab('ask')}
+        >
+          <ChatIcon size={16} />
+          <span>Ask Meeting</span>
+        </button>
+      </nav>
+
+      {activeTab === 'transcript' && (
+        <TranscriptTab
+          segments={segments}
+          activeSpeakers={activeSpeakers}
+          isLiveOverlap={isLiveOverlap}
+          isRecording={recordingState === 'recording'}
+        />
+      )}
+
+      {activeTab === 'facilitator' && (
+        <FacilitatorTab
+          pulse={pulse}
+          finalReport={finalReport}
+          agendaItems={agendaItems}
+          onToggleAgendaCovered={handleToggleAgendaCovered}
+          onRefreshPulse={() => void handleRefreshPulse(false)}
+          isRefreshingPulse={isRefreshingPulse}
+          canRefresh={Boolean(sessionId && segments.length > 0)}
+          onCopyMarkdown={() => void handleCopyMarkdown()}
+          onCopyFollowUpEmail={() => void handleCopyFollowUpEmail()}
+          onDownloadMarkdown={handleDownloadMarkdown}
+          hasExportableContent={hasExportableContent}
+        />
+      )}
+
+      {activeTab === 'ask' && (
+        <AskMeetingTab
+          messages={chatMessages}
+          onAskQuestion={handleAskQuestion}
+          isAsking={isAsking}
+          hasTranscript={Boolean(sessionId && segments.length > 0)}
+        />
+      )}
+
+      <Snackbar notice={snackbar} onDismiss={() => setSnackbar(null)} />
+    </div>
   );
 }

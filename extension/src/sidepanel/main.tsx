@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/m3-tokens.css';
+import './styles/sidepanel.css';
 import App from './App';
 
 const rootEl = document.getElementById('root');
