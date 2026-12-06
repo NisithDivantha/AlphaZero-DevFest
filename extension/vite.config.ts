@@ -21,8 +21,15 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    cors: {
+      origin: [/^chrome-extension:\/\//, /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/],
+    },
     hmr: {
+      host: 'localhost',
       port: 5173,
     },
+  },
+  legacy: {
+    skipWebSocketTokenCheck: true,
   },
 });
