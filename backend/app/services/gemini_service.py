@@ -266,7 +266,7 @@ class GeminiService:
         self.reasoning_model = (
             reasoning_model
             or os.getenv("REASONING_MODEL", "").strip()
-            or "gemini-4-hydrogen"
+            or "gemini-3.5-flash-lite"
         )
         configured_transcribe = (
             transcribe_model
