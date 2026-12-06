@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react';
+import facilitatorLogoUrl from '../../assets/facilitator-logo.svg';
 import type { InsightLanguage, RecordingState } from '../../shared/messages';
-import { DarkModeIcon, LightModeIcon, SparklesIcon } from './Icons';
+import { DarkModeIcon, LightModeIcon } from './Icons';
 
 interface TopAppBarProps {
   theme: 'dark' | 'light';
@@ -35,12 +36,9 @@ export function TopAppBar({
       <div className="top-app-bar-row">
         <div className="brand-group">
           <span className="brand-icon-badge" aria-hidden="true">
-            <SparklesIcon size={17} />
+            <img src={facilitatorLogoUrl} alt="" width={28} height={28} className="brand-logo" />
           </span>
-          <div className="brand-titles">
-            <h1 className="brand-title">Meet AI Facilitator</h1>
-            <span className="brand-subtitle">English · සිංහල · Code-Switched</span>
-          </div>
+          <h1 className="brand-title">Meet AI Facilitator</h1>
         </div>
 
         <div className="top-controls">
@@ -83,7 +81,7 @@ export function TopAppBar({
       </div>
 
       <div className="lang-pill-row">
-        <span className="lang-pill-label">Insight language</span>
+        <span className="lang-pill-label">Language</span>
         <div
           className="lang-segmented-pill"
           role="radiogroup"

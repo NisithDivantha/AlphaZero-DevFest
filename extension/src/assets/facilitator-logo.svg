@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <!-- Smooth 3D sculpted pill gradients flowing from Gemini Cyan -> Google Blue -> Periwinkle Indigo -->
+    <linearGradient id="wave-1" x1="18" y1="32" x2="18" y2="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8AEBFF" />
+      <stop offset="55%" stop-color="#40AEFF" />
+      <stop offset="100%" stop-color="#1E73E8" />
+    </linearGradient>
+
+    <linearGradient id="wave-2" x1="37" y1="14" x2="39" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#76E0FF" />
+      <stop offset="45%" stop-color="#3A9BFF" />
+      <stop offset="100%" stop-color="#155FD8" />
+    </linearGradient>
+
+    <linearGradient id="wave-3" x1="57" y1="34" x2="59" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B9BFF" />
+      <stop offset="50%" stop-color="#2B72EE" />
+      <stop offset="100%" stop-color="#194FC8" />
+    </linearGradient>
+
+    <linearGradient id="wave-4" x1="77" y1="54" x2="77" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7A86FF" />
+      <stop offset="55%" stop-color="#4869F5" />
+      <stop offset="100%" stop-color="#2252D6" />
+    </linearGradient>
+
+    <!-- Luminous Gemini 4-point star gradient -->
+    <linearGradient id="gemini-spark" x1="60" y1="12" x2="90" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A8F2FF" />
+      <stop offset="45%" stop-color="#53A8FF" />
+      <stop offset="100%" stop-color="#7E82FF" />
+    </linearGradient>
+
+    <!-- Subtle top-left specular sheen to give each pill bar soft 3D volume -->
+    <linearGradient id="pill-sheen" x1="0" y1="0" x2="1" y2="0.4">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34" />
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#07225E" stop-opacity="0.16" />
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(-1 2)">
+    <!-- Vertical pill audio wave bars (sculpted rounded capsules) -->
+    <!-- Bar 1: Left entry wave -->
+    <rect x="11" y="34" width="13.5" height="36" rx="6.75" fill="url(#wave-1)" />
+    <rect x="11" y="34" width="13.5" height="36" rx="6.75" fill="url(#pill-sheen)" />
+
+    <!-- Bar 2: Primary tall voice peak -->
+    <rect x="30.5" y="15" width="13.5" height="70" rx="6.75" fill="url(#wave-2)" />
+    <rect x="30.5" y="15" width="13.5" height="70" rx="6.75" fill="url(#pill-sheen)" />
+
+    <!-- Bar 3: Mid conversational wave (cradles Gemini spark above-right) -->
+    <rect x="50" y="36" width="13.5" height="47" rx="6.75" fill="url(#wave-3)" />
+    <rect x="50" y="36" width="13.5" height="47" rx="6.75" fill="url(#pill-sheen)" />
+
+    <!-- Bar 4: Right cadence pill beneath Gemini spark -->
+    <rect x="69.5" y="55" width="13.5" height="26" rx="6.75" fill="url(#wave-4)" />
+    <rect x="69.5" y="55" width="13.5" height="26" rx="6.75" fill="url(#pill-sheen)" />
+
+    <!-- Gemini 4-point spark integrated into the upper-right crest of the waveform -->
+    <path
+      d="M 76 11
+         C 78.2 21.2 80.8 23.8 91 26
+         C 80.8 28.2 78.2 30.8 76 41
+         C 73.8 30.8 71.2 28.2 61 26
+         C 71.2 23.8 73.8 21.2 76 11 Z"
+      fill="url(#gemini-spark)"
+    />
+  </g>
+</svg>
