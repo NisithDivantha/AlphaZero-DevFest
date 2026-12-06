@@ -311,7 +311,7 @@ export function TranscriptTab({
     }
     if (!isRecording && highlightedCitation) return;
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [groupedBubbles.length, segments.length, showLiveActivityBubble, isRecording, highlightedCitation]);
+  }, [groupedBubbles.length, segments.length, isRecording, highlightedCitation]);
 
   // Jump to and briefly highlight a clicked citation from Ask Meeting
   useEffect(() => {
@@ -379,7 +379,6 @@ export function TranscriptTab({
     (meetingTitle.trim().length > 0 && meetingTitle.trim() !== "Google Meet Session");
 
   const setupSummaryParts: string[] = [insightLanguage];
-  if (noiseReductionEnabled) setupSummaryParts.push("Noise filter");
   if (meetingTitle.trim() && meetingTitle.trim() !== "Google Meet Session") {
     setupSummaryParts.push(meetingTitle.trim());
   }
@@ -804,13 +803,34 @@ export function TranscriptTab({
               </button>
             </section>
           )
-        ) : segments.length === 0 && !showLiveActivityBubble ? (
+        ) : segments.length === 0 ? (
           <div className="empty-state">
             <span className="empty-state-logo" aria-hidden="true">
               <img src={facilitatorLogoUrl} alt="" width={34} height={34} />
             </span>
             <h2 className="empty-state-title">Listening…</h2>
             <p className="empty-state-desc">Transcript appears here in English and සිංහල.</p>
+            <div className="transcript-activity-slot transcript-activity-slot--centered">
+              <div
+                className={`transcript-pending-bubble${
+                  showLiveActivityBubble ? "" : " transcript-pending-bubble--hidden"
+                }`}
+                role="status"
+                aria-live="polite"
+                aria-hidden={!showLiveActivityBubble}
+              >
+                <span className="transcript-pending-label">
+                  {activeSpeakers.length > 0
+                    ? activeSpeakers.join(", ")
+                    : "Transcribing audio"}
+                </span>
+                <span className="typing-dots" aria-hidden="true">
+                  <span className="typing-dot" />
+                  <span className="typing-dot" />
+                  <span className="typing-dot" />
+                </span>
+              </div>
+            </div>
           </div>
         ) : (
           <>
@@ -863,18 +883,27 @@ export function TranscriptTab({
               );
             })}
 
-            {showLiveActivityBubble && (
-              <div className="transcript-pending-bubble" role="status" aria-live="polite">
-                <span className="transcript-pending-label">
-                  {activeSpeakers.length > 0
-                    ? activeSpeakers.join(", ")
-                    : "Transcribing audio"}
-                </span>
-                <span className="typing-dots" aria-hidden="true">
-                  <span className="typing-dot" />
-                  <span className="typing-dot" />
-                  <span className="typing-dot" />
-                </span>
+            {isRecording && (
+              <div className="transcript-activity-slot">
+                <div
+                  className={`transcript-pending-bubble${
+                    showLiveActivityBubble ? "" : " transcript-pending-bubble--hidden"
+                  }`}
+                  role="status"
+                  aria-live="polite"
+                  aria-hidden={!showLiveActivityBubble}
+                >
+                  <span className="transcript-pending-label">
+                    {activeSpeakers.length > 0
+                      ? activeSpeakers.join(", ")
+                      : "Transcribing audio"}
+                  </span>
+                  <span className="typing-dots" aria-hidden="true">
+                    <span className="typing-dot" />
+                    <span className="typing-dot" />
+                    <span className="typing-dot" />
+                  </span>
+                </div>
               </div>
             )}
           </>

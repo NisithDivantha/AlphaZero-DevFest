@@ -1,19 +1,19 @@
 /* Meet AI Facilitator — Matte Neutral Design Tokens (Stitch-inspired)
- * Typography: Hanken Grotesk Variable (weights 100–900 + italic) with Noto Sans Sinhala fallback.
+ * Typography: Hanken Grotesk Variable (default weight 300) with Noto Serif Sinhala Variable fallback.
  * Default theme: Matte Charcoal Dark (#1B1C1E) with Light mode (#F8F9FA) toggle.
  * Consistent 1px hairline borders throughout, zero heavy glass blur or ambient glows.
  */
 
 @import '@fontsource-variable/hanken-grotesk';
 @import '@fontsource-variable/hanken-grotesk/wght-italic.css';
-@import '@fontsource-variable/noto-sans-sinhala';
+@import '@fontsource-variable/noto-serif-sinhala';
 
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
 
   /* Typography */
-  --md-sys-typescale-font: 'Hanken Grotesk Variable', 'Noto Sans Sinhala Variable', sans-serif;
+  --md-sys-typescale-font: 'Hanken Grotesk Variable', 'Noto Serif Sinhala Variable', sans-serif;
 
   /* Primary Accent (Google Blue — reserved for primary CTA & focus) */
   --md-sys-color-primary: #3b82f6;
@@ -87,22 +87,22 @@
   --md-sys-shape-corner-2xl: 20px;
   --md-sys-shape-corner-full: 9999px;
 
-  /* Typescale Tokens */
-  --md-sys-typescale-headline-md-size: 20px;
-  --md-sys-typescale-headline-md-line-height: 26px;
-  --md-sys-typescale-title-large-size: 16px;
-  --md-sys-typescale-title-large-line-height: 22px;
-  --md-sys-typescale-title-medium-size: 14px;
-  --md-sys-typescale-title-medium-line-height: 20px;
-  --md-sys-typescale-title-small-size: 13px;
-  --md-sys-typescale-title-small-line-height: 18px;
-  --md-sys-typescale-body-medium-size: 13px;
-  --md-sys-typescale-body-medium-line-height: 19px;
-  --md-sys-typescale-body-small-size: 12px;
-  --md-sys-typescale-body-small-line-height: 16px;
-  --md-sys-typescale-label-large-size: 13.5px;
-  --md-sys-typescale-label-medium-size: 12px;
-  --md-sys-typescale-label-small-size: 11px;
+  /* Typescale Tokens (bumped 1 step up for clean Light 300 legibility) */
+  --md-sys-typescale-headline-md-size: 22px;
+  --md-sys-typescale-headline-md-line-height: 28px;
+  --md-sys-typescale-title-large-size: 17px;
+  --md-sys-typescale-title-large-line-height: 23px;
+  --md-sys-typescale-title-medium-size: 15px;
+  --md-sys-typescale-title-medium-line-height: 21px;
+  --md-sys-typescale-title-small-size: 14px;
+  --md-sys-typescale-title-small-line-height: 20px;
+  --md-sys-typescale-body-medium-size: 14px;
+  --md-sys-typescale-body-medium-line-height: 21px;
+  --md-sys-typescale-body-small-size: 13px;
+  --md-sys-typescale-body-small-line-height: 18px;
+  --md-sys-typescale-label-large-size: 14.5px;
+  --md-sys-typescale-label-medium-size: 13px;
+  --md-sys-typescale-label-small-size: 12px;
 
   /* Spacing Scale */
   --md-sys-space-xs: 4px;
@@ -199,8 +199,9 @@ body,
   background-color: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
   font-family: var(--md-sys-typescale-font);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 14px;
+  font-weight: 300;
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -210,6 +211,7 @@ input,
 textarea,
 select {
   font-family: inherit;
+  font-weight: inherit;
 }
 
 ::-webkit-scrollbar {

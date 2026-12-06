@@ -1,7 +1,7 @@
 import { memo, useEffect, useState, type ReactElement } from 'react';
 import facilitatorLogoUrl from '../../assets/facilitator-logo.svg';
 import type { RecordingState } from '../../shared/messages';
-import { DarkModeIcon, LightModeIcon } from './Icons';
+import { CloseIcon, DarkModeIcon, LightModeIcon } from './Icons';
 
 interface TopAppBarProps {
   theme: 'dark' | 'light';
@@ -90,6 +90,16 @@ export const TopAppBar = memo(function TopAppBar({
             title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
           >
             {theme === 'dark' ? <LightModeIcon size={19} /> : <DarkModeIcon size={19} />}
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => window.close()}
+            aria-label="Close side panel"
+            title="Close panel"
+          >
+            <CloseIcon size={18} />
           </button>
         </div>
       </div>

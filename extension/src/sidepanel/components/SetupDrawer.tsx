@@ -44,7 +44,6 @@ export function SetupDrawer({
     (title.trim().length > 0 && title.trim() !== 'Google Meet Session');
 
   const summaryParts: string[] = [];
-  if (noiseReductionEnabled) summaryParts.push('Noise filter');
   if (agendaTopics.length > 0) summaryParts.push(`${agendaTopics.length} agenda`);
   if (keywordCount > 0) summaryParts.push(`${keywordCount} keywords`);
   const summaryText = summaryParts.join(' · ');
