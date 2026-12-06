@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactElement } from "react";
 import facilitatorLogoUrl from "../../assets/facilitator-logo.svg";
-import type { TranscriptSegment } from "../../shared/messages";
+import type { InsightLanguage, TranscriptSegment } from "../../shared/messages";
 import type { LocalMicMeterState } from "../hooks/useLocalMicMeter";
 import { AddIcon, CloseIcon, MicIcon, OverlapIcon, TuneIcon } from "./Icons";
 import { SetupDrawer } from "./SetupDrawer";
+
+const FACILITATOR_LANGUAGES: InsightLanguage[] = ["English", "Sinhala"];
 
 interface TranscriptTabProps {
   segments: TranscriptSegment[];
@@ -12,12 +14,17 @@ interface TranscriptTabProps {
   localSpeakerName: string;
   localUserMuted: boolean;
   micMeter: LocalMicMeterState;
+  clipsSent: number;
+  inFlightClips: number;
+  totalTokensUsed: number;
   isLiveOverlap: boolean;
   isRecording: boolean;
   isOnMeetTab: boolean;
   micPermission: "granted" | "prompt" | "denied";
   onEnableMic: () => void;
   isUploadingDemo: boolean;
+  insightLanguage: InsightLanguage;
+  onChangeInsightLanguage: (lang: InsightLanguage) => void;
   meetingTitle: string;
   onChangeTitle: (next: string) => void;
   agendaTopics: string[];
@@ -41,6 +48,49 @@ function getInitials(name: string): string {
   return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
 }
 
+interface GroupedTranscriptBubble {
+  id: string;
+  speaker: string;
+  track: TranscriptSegment["track"];
+  startTimestampSec: number;
+  texts: string[];
+  isOverlap: boolean;
+  overlapSpeakers: string[];
+}
+
+function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscriptBubble[] {
+  const groups: GroupedTranscriptBubble[] = [];
+
+  for (const seg of segments) {
+    const speakerKey = seg.speaker.trim().toLowerCase();
+    const last = groups[groups.length - 1];
+
+    if (last && last.speaker.trim().toLowerCase() === speakerKey && last.track === seg.track) {
+      last.texts.push(seg.text);
+      if (seg.is_overlap) {
+        last.isOverlap = true;
+        for (const s of seg.overlap_speakers) {
+          if (!last.overlapSpeakers.includes(s)) {
+            last.overlapSpeakers.push(s);
+          }
+        }
+      }
+    } else {
+      groups.push({
+        id: seg.id,
+        speaker: seg.speaker,
+        track: seg.track,
+        startTimestampSec: seg.timestamp_sec,
+        texts: [seg.text],
+        isOverlap: seg.is_overlap,
+        overlapSpeakers: [...seg.overlap_speakers],
+      });
+    }
+  }
+
+  return groups;
+}
+
 export function TranscriptTab({
   segments,
   activeSpeakers,
@@ -48,12 +98,17 @@ export function TranscriptTab({
   localSpeakerName,
   localUserMuted,
   micMeter,
+  clipsSent,
+  inFlightClips,
+  totalTokensUsed,
   isLiveOverlap,
   isRecording,
   isOnMeetTab,
   micPermission,
   onEnableMic,
   isUploadingDemo,
+  insightLanguage,
+  onChangeInsightLanguage,
   meetingTitle,
   onChangeTitle,
   agendaTopics,
@@ -66,9 +121,13 @@ export function TranscriptTab({
   const [setupDone, setSetupDone] = useState(false);
   const [draftTopic, setDraftTopic] = useState("");
 
+  const groupedBubbles = useMemo(() => groupConsecutiveSegments(segments), [segments]);
+  const showLiveActivityBubble = isRecording && (activeSpeakers.length > 0 || inFlightClips > 0);
+  const showLiveStats = isRecording || clipsSent > 0 || totalTokensUsed > 0;
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [segments.length]);
+  }, [groupedBubbles.length, segments.length, showLiveActivityBubble]);
 
   const showOnboarding = segments.length === 0 && !isRecording;
   const micGranted = micPermission === "granted";
@@ -76,6 +135,11 @@ export function TranscriptTab({
     isOnMeetTab || isRecording || activeSpeakers.length > 0 || detectedSpeakers.length > 0;
   const showSpeakingNowRow = isOnMeetTab || isRecording || activeSpeakers.length > 0;
   const activeSpeakerKeys = new Set(activeSpeakers.map((name) => name.toLowerCase()));
+  const localKey = localSpeakerName.trim().toLowerCase();
+  const hasRemoteSpeaker = activeSpeakers.some((name) => {
+    const key = name.trim().toLowerCase();
+    return key !== localKey && key !== "you";
+  });
 
   const keywordCount = keywordsInput
     .split(",")
@@ -86,7 +150,7 @@ export function TranscriptTab({
     keywordCount > 0 ||
     (meetingTitle.trim().length > 0 && meetingTitle.trim() !== "Google Meet Session");
 
-  const setupSummaryParts: string[] = [];
+  const setupSummaryParts: string[] = [insightLanguage];
   if (meetingTitle.trim() && meetingTitle.trim() !== "Google Meet Session") {
     setupSummaryParts.push(meetingTitle.trim());
   }
@@ -148,12 +212,38 @@ export function TranscriptTab({
                     <OverlapIcon size={15} />
                   </span>
                 )}
-                {localUserMuted ? (
+                {!localUserMuted && micMeter.isSpeaking ? (
+                  <span
+                    className="live-waveform live-waveform--active"
+                    aria-label="Live microphone audio level"
+                    title="Microphone active"
+                  >
+                    {micMeter.levels.map((level, idx) => (
+                      <span
+                        key={idx}
+                        className="live-waveform-bar"
+                        style={{ height: `${Math.round(4 + level * 14)}px` }}
+                      />
+                    ))}
+                  </span>
+                ) : hasRemoteSpeaker ? (
+                  <span
+                    className="live-waveform live-waveform--active live-waveform--remote"
+                    aria-label="Remote participant speaking"
+                    title="Remote participant speaking"
+                  >
+                    <span className="live-waveform-bar" />
+                    <span className="live-waveform-bar" />
+                    <span className="live-waveform-bar" />
+                    <span className="live-waveform-bar" />
+                    <span className="live-waveform-bar" />
+                  </span>
+                ) : localUserMuted ? (
                   <span className="mic-state-label">Muted</span>
                 ) : (
                   micMeter.isActive && (
                     <span
-                      className={`live-waveform${micMeter.isSpeaking ? " live-waveform--active" : ""}`}
+                      className="live-waveform"
                       aria-label="Live microphone audio level"
                       title="Microphone active"
                     >
@@ -211,6 +301,28 @@ export function TranscriptTab({
                 <span className="muted-note">Detecting speakers…</span>
               )}
             </div>
+
+            {showLiveStats && (
+              <div className="live-stats-row" aria-label="Live transcription stats">
+                <span className="live-stat-item">
+                  <strong>{clipsSent}</strong> {clipsSent === 1 ? "clip" : "clips"} sent
+                </span>
+                <span className="live-stat-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="live-stat-item">
+                  <strong>{totalTokensUsed.toLocaleString()}</strong> tokens
+                </span>
+                {inFlightClips > 0 && (
+                  <>
+                    <span className="live-stat-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="live-stat-sending">Sending to Gemini…</span>
+                  </>
+                )}
+              </div>
+            )}
           </section>
         )}
 
@@ -254,6 +366,30 @@ export function TranscriptTab({
               </div>
 
               <div className="setup-guide-fields">
+                <div className="field-group">
+                  <span className="field-label">Facilitator language</span>
+                  <div
+                    className="lang-segmented-pill lang-segmented-pill--full"
+                    role="radiogroup"
+                    aria-label="Facilitator response language"
+                  >
+                    {FACILITATOR_LANGUAGES.map((lang) => (
+                      <button
+                        key={lang}
+                        type="button"
+                        role="radio"
+                        aria-checked={insightLanguage === lang}
+                        className={`lang-pill-option${
+                          insightLanguage === lang ? " lang-pill-option--active" : ""
+                        }`}
+                        onClick={() => onChangeInsightLanguage(lang)}
+                      >
+                        {lang}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="field-group">
                   <label className="field-label" htmlFor="onboarding-title-input">
                     Title
@@ -371,7 +507,7 @@ export function TranscriptTab({
               </button>
             </section>
           )
-        ) : segments.length === 0 ? (
+        ) : segments.length === 0 && !showLiveActivityBubble ? (
           <div className="empty-state">
             <span className="empty-state-logo" aria-hidden="true">
               <img src={facilitatorLogoUrl} alt="" width={34} height={34} />
@@ -380,42 +516,61 @@ export function TranscriptTab({
             <p className="empty-state-desc">Transcript appears here in English and සිංහල.</p>
           </div>
         ) : (
-          segments.map((segment) => {
-            const isLocal = segment.track === "local";
-            return (
-              <article
-                key={segment.id}
-                className={`transcript-card${isLocal ? " transcript-card--local" : ""}`}
-              >
-                <div className="transcript-card-meta">
-                  <div className="speaker-identity">
-                    <span className="speaker-avatar" aria-hidden="true">
-                      {getInitials(segment.speaker)}
-                    </span>
-                    <span className="speaker-name">
-                      {segment.speaker}
-                      {isLocal && segment.speaker.toLowerCase() !== "you" ? " (You)" : ""}
-                    </span>
+          <>
+            {groupedBubbles.map((bubble) => {
+              const isLocal = bubble.track === "local";
+              return (
+                <article
+                  key={bubble.id}
+                  className={`transcript-card${isLocal ? " transcript-card--local" : ""}`}
+                >
+                  <div className="transcript-card-meta">
+                    <div className="speaker-identity">
+                      <span className="speaker-avatar" aria-hidden="true">
+                        {getInitials(bubble.speaker)}
+                      </span>
+                      <span className="speaker-name">
+                        {bubble.speaker}
+                        {isLocal && bubble.speaker.toLowerCase() !== "you" ? " (You)" : ""}
+                      </span>
+                    </div>
+                    <time className="transcript-time">
+                      {formatTimestamp(bubble.startTimestampSec)}
+                    </time>
                   </div>
-                  <time className="transcript-time">{formatTimestamp(segment.timestamp_sec)}</time>
-                </div>
 
-                <p className="transcript-text">{segment.text}</p>
+                  <p className="transcript-text">{bubble.texts.join(" ")}</p>
 
-                {segment.is_overlap && (
-                  <span className="overlap-note">
-                    <OverlapIcon size={13} />
-                    <span>
-                      Overlap
-                      {segment.overlap_speakers.length > 0
-                        ? ` · ${segment.overlap_speakers.join(" + ")}`
-                        : ""}
+                  {bubble.isOverlap && (
+                    <span className="overlap-note">
+                      <OverlapIcon size={13} />
+                      <span>
+                        Overlap
+                        {bubble.overlapSpeakers.length > 0
+                          ? ` · ${bubble.overlapSpeakers.join(" + ")}`
+                          : ""}
+                      </span>
                     </span>
-                  </span>
-                )}
-              </article>
-            );
-          })
+                  )}
+                </article>
+              );
+            })}
+
+            {showLiveActivityBubble && (
+              <div className="transcript-pending-bubble" role="status" aria-live="polite">
+                <span className="transcript-pending-label">
+                  {activeSpeakers.length > 0
+                    ? activeSpeakers.join(", ")
+                    : "Transcribing audio"}
+                </span>
+                <span className="typing-dots" aria-hidden="true">
+                  <span className="typing-dot" />
+                  <span className="typing-dot" />
+                  <span className="typing-dot" />
+                </span>
+              </div>
+            )}
+          </>
         )}
 
         <div ref={bottomRef} />

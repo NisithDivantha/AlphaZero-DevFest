@@ -86,7 +86,7 @@ function mergeUniqueSpeakers(...lists: Array<Array<string | null | undefined> | 
 
 export default function App(): ReactElement {
   const [theme, setTheme] = useState<ThemeMode>('dark');
-  const [insightLanguage, setInsightLanguage] = useState<InsightLanguage>('Bilingual');
+  const [insightLanguage, setInsightLanguage] = useState<InsightLanguage>('English');
   const [activeTab, setActiveTab] = useState<ActiveTab>('transcript');
 
   const [backendOnline, setBackendOnline] = useState(true);
@@ -105,6 +105,9 @@ export default function App(): ReactElement {
   const [isLiveOverlap, setIsLiveOverlap] = useState(false);
   const [isOnMeetTab, setIsOnMeetTab] = useState(false);
   const [localUserMuted, setLocalUserMuted] = useState(false);
+  const [clipsSent, setClipsSent] = useState(0);
+  const [inFlightClips, setInFlightClips] = useState(0);
+  const [totalTokensUsed, setTotalTokensUsed] = useState(0);
 
   const recordingStateRef = useRef<RecordingState>(recordingState);
   recordingStateRef.current = recordingState;
@@ -192,6 +195,9 @@ export default function App(): ReactElement {
         setIsLiveOverlap(Boolean(status.isOverlap));
         setIsOnMeetTab(Boolean(status.isOnMeetTab));
         setLocalUserMuted(Boolean(status.localUserMuted));
+        setClipsSent(status.clipsSent ?? 0);
+        setInFlightClips(status.inFlightClips ?? 0);
+        setTotalTokensUsed(status.totalTokensUsed ?? 0);
         if (status.localUserName) setLocalSpeakerName(status.localUserName);
       } catch {
         // Service worker may not be awake yet
@@ -315,6 +321,12 @@ export default function App(): ReactElement {
 
         case 'TRANSCRIPT_SEGMENTS_RECEIVED':
           setSegments((prev) => mergeTranscriptSegments(prev, message.segments));
+          break;
+
+        case 'TRANSCRIPTION_STATS_UPDATED':
+          setClipsSent(message.clipsSent);
+          setInFlightClips(message.inFlightClips);
+          setTotalTokensUsed(message.totalTokensUsed);
           break;
 
         case 'ACTIVE_SPEAKERS_LIVE': {
@@ -549,6 +561,9 @@ export default function App(): ReactElement {
       setAgendaItems(created.agenda);
       setSegments([]);
       setDetectedSpeakers([]);
+      setClipsSent(0);
+      setInFlightClips(0);
+      setTotalTokensUsed(0);
       setPulse(null);
       setFinalReport(null);
       setChatMessages([]);
@@ -610,6 +625,9 @@ export default function App(): ReactElement {
       setSessionId(created.session_id);
       setAgendaItems(created.agenda);
       setDetectedSpeakers([]);
+      setClipsSent(0);
+      setInFlightClips(0);
+      setTotalTokensUsed(0);
       setChatMessages([]);
 
       const report = await finalizeWithDemoAudio(
@@ -781,8 +799,6 @@ export default function App(): ReactElement {
       <TopAppBar
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-        insightLanguage={insightLanguage}
-        onChangeInsightLanguage={setInsightLanguage}
         recordingState={isUploadingDemo ? 'finalizing' : recordingState}
         elapsedSec={elapsedSec}
         backendOnline={backendOnline}
@@ -842,12 +858,17 @@ export default function App(): ReactElement {
             localSpeakerName={localSpeakerName}
             localUserMuted={localUserMuted}
             micMeter={micMeter}
+            clipsSent={clipsSent}
+            inFlightClips={inFlightClips}
+            totalTokensUsed={totalTokensUsed}
             isLiveOverlap={effectiveIsOverlap}
             isRecording={recordingState === 'recording'}
             isOnMeetTab={isOnMeetTab}
             micPermission={micPermission}
             onEnableMic={() => void handleEnableMicClick()}
             isUploadingDemo={isUploadingDemo}
+            insightLanguage={insightLanguage}
+            onChangeInsightLanguage={setInsightLanguage}
             meetingTitle={meetingTitle}
             onChangeTitle={(next) => {
               setMeetingTitle(next);
@@ -873,6 +894,8 @@ export default function App(): ReactElement {
             pulse={pulse}
             finalReport={finalReport}
             agendaItems={agendaItems}
+            insightLanguage={insightLanguage}
+            onChangeInsightLanguage={setInsightLanguage}
             onToggleAgendaCovered={handleToggleAgendaCovered}
             onRefreshPulse={() => void handleRefreshPulse(false)}
             isRefreshingPulse={isRefreshingPulse}

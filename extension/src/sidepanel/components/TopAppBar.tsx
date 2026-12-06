@@ -1,19 +1,15 @@
 import type { ReactElement } from 'react';
 import facilitatorLogoUrl from '../../assets/facilitator-logo.svg';
-import type { InsightLanguage, RecordingState } from '../../shared/messages';
+import type { RecordingState } from '../../shared/messages';
 import { DarkModeIcon, LightModeIcon } from './Icons';
 
 interface TopAppBarProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
-  insightLanguage: InsightLanguage;
-  onChangeInsightLanguage: (lang: InsightLanguage) => void;
   recordingState: RecordingState;
   elapsedSec: number;
   backendOnline: boolean;
 }
-
-const LANGUAGES: InsightLanguage[] = ['English', 'Sinhala', 'Bilingual'];
 
 function formatTimer(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
@@ -25,8 +21,6 @@ function formatTimer(seconds: number): string {
 export function TopAppBar({
   theme,
   onToggleTheme,
-  insightLanguage,
-  onChangeInsightLanguage,
   recordingState,
   elapsedSec,
   backendOnline,
@@ -36,7 +30,7 @@ export function TopAppBar({
       <div className="top-app-bar-row">
         <div className="brand-group">
           <span className="brand-icon-badge" aria-hidden="true">
-            <img src={facilitatorLogoUrl} alt="" width={28} height={28} className="brand-logo" />
+            <img src={facilitatorLogoUrl} alt="" width={34} height={34} className="brand-logo" />
           </span>
           <h1 className="brand-title">Meet AI Facilitator</h1>
         </div>
@@ -77,30 +71,6 @@ export function TopAppBar({
           >
             {theme === 'dark' ? <LightModeIcon size={19} /> : <DarkModeIcon size={19} />}
           </button>
-        </div>
-      </div>
-
-      <div className="lang-pill-row">
-        <span className="lang-pill-label">Language</span>
-        <div
-          className="lang-segmented-pill"
-          role="radiogroup"
-          aria-label="Insight output language"
-        >
-          {LANGUAGES.map((lang) => (
-            <button
-              key={lang}
-              type="button"
-              role="radio"
-              aria-checked={insightLanguage === lang}
-              className={`lang-pill-option${
-                insightLanguage === lang ? ' lang-pill-option--active' : ''
-              }`}
-              onClick={() => onChangeInsightLanguage(lang)}
-            >
-              {lang}
-            </button>
-          ))}
         </div>
       </div>
     </header>

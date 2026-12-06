@@ -1,5 +1,10 @@
 import type { ReactElement } from 'react';
-import type { AgendaItem, FacilitatorPulse, FinalMeetingReport } from '../../shared/messages';
+import type {
+  AgendaItem,
+  FacilitatorPulse,
+  FinalMeetingReport,
+  InsightLanguage,
+} from '../../shared/messages';
 import {
   CheckCircleIcon,
   ChecklistIcon,
@@ -12,10 +17,14 @@ import {
   SparklesIcon,
 } from './Icons';
 
+const FACILITATOR_LANGUAGES: InsightLanguage[] = ['English', 'Sinhala'];
+
 interface FacilitatorTabProps {
   pulse: FacilitatorPulse | null;
   finalReport: FinalMeetingReport | null;
   agendaItems: AgendaItem[];
+  insightLanguage: InsightLanguage;
+  onChangeInsightLanguage: (lang: InsightLanguage) => void;
   onToggleAgendaCovered: (id: string) => void;
   onRefreshPulse: () => void;
   isRefreshingPulse: boolean;
@@ -31,6 +40,8 @@ export function FacilitatorTab({
   pulse,
   finalReport,
   agendaItems,
+  insightLanguage,
+  onChangeInsightLanguage,
   onToggleAgendaCovered,
   onRefreshPulse,
   isRefreshingPulse,
@@ -67,7 +78,26 @@ export function FacilitatorTab({
     <div className="tab-panel" role="tabpanel" aria-label="Facilitator insights">
       <div className="scroll-content">
         <div className="facilitator-toolbar">
-          <span className="toolbar-meta-text">{pulse?.language_mix ?? ''}</span>
+          <div
+            className="lang-segmented-pill"
+            role="radiogroup"
+            aria-label="Facilitator response language"
+          >
+            {FACILITATOR_LANGUAGES.map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                role="radio"
+                aria-checked={insightLanguage === lang}
+                className={`lang-pill-option${
+                  insightLanguage === lang ? ' lang-pill-option--active' : ''
+                }`}
+                onClick={() => onChangeInsightLanguage(lang)}
+              >
+                {lang}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="m3-btn m3-btn--tonal m3-btn--compact"
