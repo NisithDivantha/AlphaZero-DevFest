@@ -165,10 +165,154 @@ export function TranscriptTab({
     setDraftTopic("");
   };
 
+  const speakersPanelNode = showSpeakersPanel ? (
+    <section
+      className={`speakers-panel${showOnboarding ? " speakers-panel--onboarding" : ""}`}
+      aria-label="Speakers"
+    >
+      {showSpeakingNowRow && (
+        <div className="speaking-now-row" role="status" aria-live="polite">
+          <span
+            className={`speaking-dot${
+              isLiveOverlap
+                ? " speaking-dot--overlap"
+                : activeSpeakers.length > 0
+                  ? " speaking-dot--active"
+                  : ""
+            }`}
+            aria-hidden="true"
+          />
+          <span className="speaking-label">{isLiveOverlap ? "Overlap" : "Speaking"}</span>
+          <span
+            className={`speaking-names${
+              activeSpeakers.length === 0 ? " speaking-names--idle" : ""
+            }`}
+          >
+            {activeSpeakers.length > 0 ? activeSpeakers.join(", ") : "No one speaking"}
+          </span>
+          {isLiveOverlap && (
+            <span className="speaking-overlap-icon" aria-hidden="true">
+              <OverlapIcon size={15} />
+            </span>
+          )}
+          {!localUserMuted && micMeter.isSpeaking ? (
+            <span
+              className="live-waveform live-waveform--active"
+              aria-label="Live microphone audio level"
+              title="Microphone active"
+            >
+              {micMeter.levels.map((level, idx) => (
+                <span
+                  key={idx}
+                  className="live-waveform-bar"
+                  style={{ height: `${Math.round(4 + level * 14)}px` }}
+                />
+              ))}
+            </span>
+          ) : hasRemoteSpeaker ? (
+            <span
+              className="live-waveform live-waveform--active live-waveform--remote"
+              aria-label="Remote participant speaking"
+              title="Remote participant speaking"
+            >
+              <span className="live-waveform-bar" />
+              <span className="live-waveform-bar" />
+              <span className="live-waveform-bar" />
+              <span className="live-waveform-bar" />
+              <span className="live-waveform-bar" />
+            </span>
+          ) : localUserMuted ? (
+            <span className="mic-state-label">Muted</span>
+          ) : (
+            micMeter.isActive && (
+              <span
+                className="live-waveform"
+                aria-label="Live microphone audio level"
+                title="Microphone active"
+              >
+                {micMeter.levels.map((level, idx) => (
+                  <span
+                    key={idx}
+                    className="live-waveform-bar"
+                    style={{ height: `${Math.round(4 + level * 14)}px` }}
+                  />
+                ))}
+              </span>
+            )
+          )}
+        </div>
+      )}
+
+      <div className="detected-speakers-row">
+        <div className="detected-speakers-header">
+          <span className="detected-speakers-label">Detected Speakers</span>
+          {detectedSpeakers.length > 0 && (
+            <span className="card-count">{detectedSpeakers.length}</span>
+          )}
+        </div>
+
+        {detectedSpeakers.length > 0 ? (
+          <div className="detected-speakers-list">
+            {detectedSpeakers.map((name) => {
+              const isCurrentlySpeaking = activeSpeakerKeys.has(name.toLowerCase());
+              const isLocalUser =
+                localSpeakerName.toLowerCase() !== "you" &&
+                name.toLowerCase() === localSpeakerName.toLowerCase();
+              return (
+                <span
+                  key={name}
+                  className={`speaker-tag${
+                    isCurrentlySpeaking ? " speaker-tag--speaking" : ""
+                  }`}
+                >
+                  <span
+                    className={`speaker-tag-dot${
+                      isCurrentlySpeaking
+                        ? isLiveOverlap
+                          ? " speaker-tag-dot--overlap"
+                          : " speaker-tag-dot--active"
+                        : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{isLocalUser ? `${name} (You)` : name}</span>
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          <span className="muted-note">Detecting speakers…</span>
+        )}
+      </div>
+
+      {showLiveStats && (
+        <div className="live-stats-row" aria-label="Live transcription stats">
+          <span className="live-stat-item">
+            <strong>{clipsSent}</strong> {clipsSent === 1 ? "clip" : "clips"} sent
+          </span>
+          <span className="live-stat-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="live-stat-item">
+            <strong>{totalTokensUsed.toLocaleString()}</strong> tokens
+          </span>
+          {inFlightClips > 0 && (
+            <>
+              <span className="live-stat-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="live-stat-sending">Sending to Gemini…</span>
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  ) : null;
+
   return (
     <div className="tab-panel" role="tabpanel" aria-label="Transcript">
-      <div className={`scroll-content${showOnboarding ? " scroll-content--centered" : ""}`}>
-        {!showOnboarding && (
+      {!showOnboarding && (
+        <div className="transcript-pinned-header">
           <SetupDrawer
             variant="compact"
             title={meetingTitle}
@@ -180,151 +324,12 @@ export function TranscriptTab({
             onChangeKeywordsInput={onChangeKeywordsInput}
             disabled={isUploadingDemo}
           />
-        )}
+          {speakersPanelNode}
+        </div>
+      )}
 
-        {showSpeakersPanel && (
-          <section
-            className={`speakers-panel${showOnboarding ? " speakers-panel--onboarding" : ""}`}
-            aria-label="Speakers"
-          >
-            {showSpeakingNowRow && (
-              <div className="speaking-now-row" role="status" aria-live="polite">
-                <span
-                  className={`speaking-dot${
-                    isLiveOverlap
-                      ? " speaking-dot--overlap"
-                      : activeSpeakers.length > 0
-                        ? " speaking-dot--active"
-                        : ""
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="speaking-label">{isLiveOverlap ? "Overlap" : "Speaking"}</span>
-                <span
-                  className={`speaking-names${
-                    activeSpeakers.length === 0 ? " speaking-names--idle" : ""
-                  }`}
-                >
-                  {activeSpeakers.length > 0 ? activeSpeakers.join(", ") : "No one speaking"}
-                </span>
-                {isLiveOverlap && (
-                  <span className="speaking-overlap-icon" aria-hidden="true">
-                    <OverlapIcon size={15} />
-                  </span>
-                )}
-                {!localUserMuted && micMeter.isSpeaking ? (
-                  <span
-                    className="live-waveform live-waveform--active"
-                    aria-label="Live microphone audio level"
-                    title="Microphone active"
-                  >
-                    {micMeter.levels.map((level, idx) => (
-                      <span
-                        key={idx}
-                        className="live-waveform-bar"
-                        style={{ height: `${Math.round(4 + level * 14)}px` }}
-                      />
-                    ))}
-                  </span>
-                ) : hasRemoteSpeaker ? (
-                  <span
-                    className="live-waveform live-waveform--active live-waveform--remote"
-                    aria-label="Remote participant speaking"
-                    title="Remote participant speaking"
-                  >
-                    <span className="live-waveform-bar" />
-                    <span className="live-waveform-bar" />
-                    <span className="live-waveform-bar" />
-                    <span className="live-waveform-bar" />
-                    <span className="live-waveform-bar" />
-                  </span>
-                ) : localUserMuted ? (
-                  <span className="mic-state-label">Muted</span>
-                ) : (
-                  micMeter.isActive && (
-                    <span
-                      className="live-waveform"
-                      aria-label="Live microphone audio level"
-                      title="Microphone active"
-                    >
-                      {micMeter.levels.map((level, idx) => (
-                        <span
-                          key={idx}
-                          className="live-waveform-bar"
-                          style={{ height: `${Math.round(4 + level * 14)}px` }}
-                        />
-                      ))}
-                    </span>
-                  )
-                )}
-              </div>
-            )}
-
-            <div className="detected-speakers-row">
-              <div className="detected-speakers-header">
-                <span className="detected-speakers-label">Detected Speakers</span>
-                {detectedSpeakers.length > 0 && (
-                  <span className="card-count">{detectedSpeakers.length}</span>
-                )}
-              </div>
-
-              {detectedSpeakers.length > 0 ? (
-                <div className="detected-speakers-list">
-                  {detectedSpeakers.map((name) => {
-                    const isCurrentlySpeaking = activeSpeakerKeys.has(name.toLowerCase());
-                    const isLocalUser =
-                      localSpeakerName.toLowerCase() !== "you" &&
-                      name.toLowerCase() === localSpeakerName.toLowerCase();
-                    return (
-                      <span
-                        key={name}
-                        className={`speaker-tag${
-                          isCurrentlySpeaking ? " speaker-tag--speaking" : ""
-                        }`}
-                      >
-                        <span
-                          className={`speaker-tag-dot${
-                            isCurrentlySpeaking
-                              ? isLiveOverlap
-                                ? " speaker-tag-dot--overlap"
-                                : " speaker-tag-dot--active"
-                              : ""
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span>{isLocalUser ? `${name} (You)` : name}</span>
-                      </span>
-                    );
-                  })}
-                </div>
-              ) : (
-                <span className="muted-note">Detecting speakers…</span>
-              )}
-            </div>
-
-            {showLiveStats && (
-              <div className="live-stats-row" aria-label="Live transcription stats">
-                <span className="live-stat-item">
-                  <strong>{clipsSent}</strong> {clipsSent === 1 ? "clip" : "clips"} sent
-                </span>
-                <span className="live-stat-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className="live-stat-item">
-                  <strong>{totalTokensUsed.toLocaleString()}</strong> tokens
-                </span>
-                {inFlightClips > 0 && (
-                  <>
-                    <span className="live-stat-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="live-stat-sending">Sending to Gemini…</span>
-                  </>
-                )}
-              </div>
-            )}
-          </section>
-        )}
+      <div className={`scroll-content${showOnboarding ? " scroll-content--centered" : ""}`}>
+        {showOnboarding && speakersPanelNode}
 
         {showOnboarding ? (
           !micGranted ? (
