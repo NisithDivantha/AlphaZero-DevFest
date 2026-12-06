@@ -1,1 +1,18 @@
-.mypy_cache/**
+# Python / uv backend
+backend/.venv/
+backend/.env
+backend/__pycache__/
+backend/**/__pycache__/
+backend/.pytest_cache/
+backend/.ruff_cache/
+*.py[cod]
+
+# Chrome Extension / Node
+extension/node_modules/
+extension/dist/
+extension/.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.log

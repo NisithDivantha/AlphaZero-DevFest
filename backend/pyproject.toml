@@ -1,22 +1,31 @@
 [project]
 name = "backend"
 version = "0.1.0"
-description = "A FastAPI backend for the application."
-requires-python = ">=3.13"
+description = "Bilingual Google Meet AI Facilitator FastAPI backend"
+readme = "../README.md"
+requires-python = ">=3.12"
 dependencies = [
-    "fastapi[standard]",
-    "asyncpg",
-    "langchain",
-    "langchain-core",
-    "langchain-google-genai",
-    "mypy",
-    "slowapi",
-    "uvicorn[standard]",
+    "fastapi[standard]>=0.165.2",
+    "google-genai>=3.7.0",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "python-multipart>=0.0.34",
 ]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
 
-[tool.hatch.build.targets.wheel]
-packages = ["app"]
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
