@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
-import { AddIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, TuneIcon } from './Icons';
+import { AddIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, TuneIcon } from './Icons';
 
 interface SetupDrawerProps {
   title: string;
@@ -10,6 +10,8 @@ interface SetupDrawerProps {
   keywordsInput: string;
   onChangeKeywordsInput: (next: string) => void;
   disabled?: boolean;
+  variant?: 'embedded' | 'compact';
+  stepNumber?: number;
 }
 
 export function SetupDrawer({
@@ -21,6 +23,8 @@ export function SetupDrawer({
   keywordsInput,
   onChangeKeywordsInput,
   disabled = false,
+  variant = 'compact',
+  stepNumber = 2,
 }: SetupDrawerProps): ReactElement {
   const [isOpen, setIsOpen] = useState(false);
   const [draftTopic, setDraftTopic] = useState('');
@@ -29,6 +33,16 @@ export function SetupDrawer({
     .split(',')
     .map((k) => k.trim())
     .filter(Boolean).length;
+
+  const isConfigured =
+    agendaTopics.length > 0 ||
+    keywordCount > 0 ||
+    (title.trim().length > 0 && title.trim() !== 'Google Meet Session');
+
+  const summaryParts: string[] = [];
+  if (agendaTopics.length > 0) summaryParts.push(`${agendaTopics.length} agenda`);
+  if (keywordCount > 0) summaryParts.push(`${keywordCount} keywords`);
+  const summaryText = summaryParts.join(' · ');
 
   const handleAddTopic = (event: FormEvent) => {
     event.preventDefault();
@@ -39,7 +53,12 @@ export function SetupDrawer({
   };
 
   return (
-    <section className="setup-card" aria-label="Meeting setup">
+    <section
+      className={`setup-card${variant === 'embedded' ? ' setup-card--embedded' : ''}${
+        isOpen ? ' setup-card--open' : ''
+      }`}
+      aria-label="Meeting setup"
+    >
       <button
         type="button"
         className="setup-card-header"
@@ -47,26 +66,40 @@ export function SetupDrawer({
         aria-expanded={isOpen}
       >
         <span className="setup-header-left">
-          <TuneIcon size={17} />
-          <span>Meeting Setup</span>
-          <span className="setup-count-pill">
-            {agendaTopics.length} agenda · {keywordCount} keywords
+          {variant === 'embedded' ? (
+            <span
+              className={`step-badge${isConfigured ? ' step-badge--done' : ''}`}
+              aria-hidden="true"
+            >
+              {isConfigured ? <CheckCircleIcon size={14} /> : stepNumber}
+            </span>
+          ) : (
+            <span className="setup-icon-wrap" aria-hidden="true">
+              <TuneIcon size={16} />
+            </span>
+          )}
+          <span className="setup-header-title">Meeting Setup</span>
+        </span>
+
+        <span className="setup-header-right">
+          {summaryText && <span className="setup-summary-text">{summaryText}</span>}
+          <span className="setup-chevron" aria-hidden="true">
+            {isOpen ? <ChevronUpIcon size={18} /> : <ChevronDownIcon size={18} />}
           </span>
         </span>
-        {isOpen ? <ChevronUpIcon size={19} /> : <ChevronDownIcon size={19} />}
       </button>
 
       {isOpen && (
         <div className="setup-card-body">
           <div className="field-group">
             <label className="field-label" htmlFor="meeting-title-input">
-              Meeting title
+              Title
             </label>
             <input
               id="meeting-title-input"
               type="text"
               className="m3-input"
-              placeholder="e.g., DevFest Sprint Sync"
+              placeholder="DevFest Sprint Sync"
               value={title}
               disabled={disabled}
               onChange={(e) => onChangeTitle(e.target.value)}
@@ -75,21 +108,21 @@ export function SetupDrawer({
 
           <div className="field-group">
             <label className="field-label" htmlFor="agenda-topic-input">
-              Agenda items (auto-tracked by AI)
+              Agenda
             </label>
             <form className="agenda-input-row" onSubmit={handleAddTopic}>
               <input
                 id="agenda-topic-input"
                 type="text"
                 className="m3-input"
-                placeholder="Add topic (e.g., Release timeline)"
+                placeholder="Add agenda item"
                 value={draftTopic}
                 disabled={disabled}
                 onChange={(e) => setDraftTopic(e.target.value)}
               />
               <button
                 type="submit"
-                className="m3-btn m3-btn--tonal m3-btn--compact"
+                className="m3-btn m3-btn--tonal m3-btn--compact m3-btn--icon-only"
                 disabled={disabled || !draftTopic.trim()}
                 aria-label="Add agenda topic"
               >
@@ -118,13 +151,13 @@ export function SetupDrawer({
 
           <div className="field-group">
             <label className="field-label" htmlFor="keywords-input">
-              Keywords &amp; teammate names (comma-separated)
+              Keywords
             </label>
             <input
               id="keywords-input"
               type="text"
               className="m3-input"
-              placeholder="e.g., Kavindi, Kasun, Cloud Run, FastAPI, Colombo"
+              placeholder="Kavindi, Cloud Run, FastAPI"
               value={keywordsInput}
               disabled={disabled}
               onChange={(e) => onChangeKeywordsInput(e.target.value)}

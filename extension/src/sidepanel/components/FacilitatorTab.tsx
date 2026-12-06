@@ -45,10 +45,7 @@ export function FacilitatorTab({
     <div className="tab-panel" role="tabpanel" aria-label="Facilitator insights">
       <div className="scroll-content">
         <div className="facilitator-toolbar">
-          <span className="language-mix-chip">
-            <SparklesIcon size={14} />
-            <span>{pulse?.language_mix ?? 'Auto-refreshes every 60s'}</span>
-          </span>
+          <span className="toolbar-meta-text">{pulse?.language_mix ?? ''}</span>
           <button
             type="button"
             className="m3-btn m3-btn--tonal m3-btn--compact"
@@ -56,7 +53,7 @@ export function FacilitatorTab({
             disabled={!canRefresh || isRefreshingPulse}
           >
             <RefreshIcon size={15} />
-            <span>{isRefreshingPulse ? 'Updating…' : 'Refresh Pulse'}</span>
+            <span>{isRefreshingPulse ? 'Updating…' : 'Refresh'}</span>
           </button>
         </div>
 
@@ -65,10 +62,9 @@ export function FacilitatorTab({
             <span className="empty-state-icon" aria-hidden="true">
               <ChecklistIcon size={22} />
             </span>
-            <h2 className="empty-state-title">Facilitator Pulse</h2>
+            <h2 className="empty-state-title">No Insights Yet</h2>
             <p className="empty-state-desc">
-              Live agenda tracking, decisions, open questions, and action items will appear here
-              automatically once speech is transcribed.
+              Decisions, agenda progress, and action items will appear here.
             </p>
           </div>
         ) : (
@@ -79,11 +75,10 @@ export function FacilitatorTab({
                 <div className="m3-card-header">
                   <h2 className="m3-card-title">
                     <ChecklistIcon size={17} />
-                    <span>Agenda Tracker</span>
+                    <span>Agenda</span>
                   </h2>
-                  <span className="status-badge status-badge--neutral">
-                    {effectiveAgenda.filter((item) => item.covered).length}/{effectiveAgenda.length}{' '}
-                    covered
+                  <span className="card-count">
+                    {effectiveAgenda.filter((item) => item.covered).length}/{effectiveAgenda.length}
                   </span>
                 </div>
                 <div className="agenda-list">
@@ -116,9 +111,9 @@ export function FacilitatorTab({
                   <CheckCircleIcon size={17} />
                   <span>Decisions</span>
                 </h2>
-                <span className="status-badge status-badge--decision">
-                  {pulse?.decisions.length ?? 0} resolved
-                </span>
+                {(pulse?.decisions.length ?? 0) > 0 && (
+                  <span className="card-count card-count--decision">{pulse?.decisions.length}</span>
+                )}
               </div>
               {pulse && pulse.decisions.length > 0 ? (
                 <ul className="bullet-list">
@@ -127,7 +122,7 @@ export function FacilitatorTab({
                   ))}
                 </ul>
               ) : (
-                <p className="muted-note">No formal decisions captured yet.</p>
+                <p className="muted-note">None captured yet.</p>
               )}
             </section>
 
@@ -138,9 +133,11 @@ export function FacilitatorTab({
                   <HelpOutlineIcon size={17} />
                   <span>Open Questions</span>
                 </h2>
-                <span className="status-badge status-badge--question">
-                  {pulse?.open_questions.length ?? 0} open
-                </span>
+                {(pulse?.open_questions.length ?? 0) > 0 && (
+                  <span className="card-count card-count--question">
+                    {pulse?.open_questions.length}
+                  </span>
+                )}
               </div>
               {pulse && pulse.open_questions.length > 0 ? (
                 <ul className="bullet-list">
@@ -149,7 +146,7 @@ export function FacilitatorTab({
                   ))}
                 </ul>
               ) : (
-                <p className="muted-note">No unresolved open questions.</p>
+                <p className="muted-note">None open.</p>
               )}
             </section>
 
@@ -160,35 +157,34 @@ export function FacilitatorTab({
                   <SparklesIcon size={17} />
                   <span>Action Items</span>
                 </h2>
-                <span className="status-badge status-badge--neutral">
-                  {pulse?.action_items.length ?? 0}
-                </span>
+                {(pulse?.action_items.length ?? 0) > 0 && (
+                  <span className="card-count">{pulse?.action_items.length}</span>
+                )}
               </div>
               {pulse && pulse.action_items.length > 0 ? (
                 <div className="action-item-list">
-                  {pulse.action_items.map((item, idx) => (
-                    <div key={`act-${idx}`} className="action-item-row">
-                      <p className="action-item-task">{item.task}</p>
-                      <div className="assist-chip-row">
-                        <span className="m3-assist-chip">Owner: {item.owner}</span>
-                        <span className="m3-assist-chip">
-                          Due: {item.deadline ? item.deadline : 'TBD'}
-                        </span>
-                        <span className="m3-assist-chip">{item.status}</span>
+                  {pulse.action_items.map((item, idx) => {
+                    const metaParts = [item.owner];
+                    if (item.deadline) metaParts.push(`Due ${item.deadline}`);
+                    if (item.status === 'done') metaParts.push('Done');
+                    return (
+                      <div key={`act-${idx}`} className="action-item-row">
+                        <p className="action-item-task">{item.task}</p>
+                        <span className="action-meta-line">{metaParts.join(' · ')}</span>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
-                <p className="muted-note">No action items extracted yet.</p>
+                <p className="muted-note">None yet.</p>
               )}
             </section>
 
-            {/* Executive Summary */}
-            <section className="m3-card" aria-label="Executive summary">
+            {/* Summary */}
+            <section className="m3-card" aria-label="Summary">
               <div className="m3-card-header">
                 <h2 className="m3-card-title">
-                  <span>Executive Summary</span>
+                  <span>Summary</span>
                 </h2>
               </div>
               {pulse && pulse.executive_summary.length > 0 ? (
@@ -198,19 +194,18 @@ export function FacilitatorTab({
                   ))}
                 </ul>
               ) : (
-                <p className="muted-note">Summary bullets will populate on the next pulse.</p>
+                <p className="muted-note">Will populate on the next update.</p>
               )}
             </section>
 
-            {/* Follow-up Email Preview (when finalized) */}
+            {/* Follow-up Email Draft (when finalized) */}
             {finalReport?.follow_up_email && (
               <section className="m3-card" aria-label="Follow-up email preview">
                 <div className="m3-card-header">
                   <h2 className="m3-card-title">
                     <MailIcon size={17} />
-                    <span>Follow-up Email Draft</span>
+                    <span>Follow-up Email</span>
                   </h2>
-                  <span className="status-badge status-badge--decision">Finalized</span>
                 </div>
                 <pre className="email-preview">{finalReport.follow_up_email}</pre>
               </section>
@@ -219,14 +214,14 @@ export function FacilitatorTab({
         )}
       </div>
 
-      {/* Sticky Bottom Export Bar */}
+      {/* Export Bar */}
       <footer className="sticky-export-bar" aria-label="Export meeting insights">
         <button
           type="button"
           className="m3-btn m3-btn--outlined m3-btn--compact"
           onClick={onCopyMarkdown}
           disabled={!hasExportableContent}
-          title="Copy full Markdown report"
+          title="Copy Markdown report"
         >
           <CopyIcon size={15} />
           <span>Markdown</span>
@@ -236,7 +231,7 @@ export function FacilitatorTab({
           className="m3-btn m3-btn--outlined m3-btn--compact"
           onClick={onCopyFollowUpEmail}
           disabled={!hasExportableContent}
-          title="Copy follow-up email draft"
+          title="Copy follow-up email"
         >
           <MailIcon size={15} />
           <span>Email</span>

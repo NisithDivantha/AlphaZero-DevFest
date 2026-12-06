@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/icons/icon-32.png" />
     <title>Enable Microphone — Meet AI Facilitator</title>
     <link rel="stylesheet" href="../sidepanel/styles/m3-tokens.css" />
     <style>
@@ -12,45 +13,67 @@
         justify-content: center;
         min-height: 100vh;
         padding: 24px;
+        background-color: var(--md-sys-color-surface);
+        background-image: var(--md-sys-surface-aura);
       }
       .perm-card {
-        max-width: 420px;
+        max-width: 380px;
         width: 100%;
         padding: 28px 24px;
-        border-radius: var(--md-sys-shape-corner-extra-large);
+        border-radius: var(--md-sys-shape-corner-2xl);
         background-color: var(--md-sys-color-surface-container);
-        border: 1px solid var(--md-sys-color-outline-variant);
+        backdrop-filter: blur(20px);
+        -webkit-backdrop-filter: blur(20px);
+        border: 1px solid var(--md-sys-color-border);
         text-align: center;
         display: flex;
         flex-direction: column;
+        align-items: center;
         gap: 14px;
+      }
+      .perm-logo-halo {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 56px;
+        height: 56px;
+        border-radius: var(--md-sys-shape-corner-full);
+        background-color: var(--md-sys-color-surface-container-low);
+        border: 1px solid var(--md-sys-color-border);
       }
       .perm-title {
         margin: 0;
-        font-size: var(--md-sys-typescale-title-large-size);
-        font-weight: 600;
+        font-size: var(--md-sys-typescale-headline-md-size);
+        line-height: var(--md-sys-typescale-headline-md-line-height);
+        font-weight: 700;
+        letter-spacing: -0.025em;
       }
       .perm-desc {
         margin: 0;
         font-size: var(--md-sys-typescale-body-medium-size);
+        line-height: var(--md-sys-typescale-body-medium-line-height);
         color: var(--md-sys-color-on-surface-variant);
       }
       .perm-btn {
-        align-self: center;
         height: 40px;
         padding: 0 22px;
-        border: none;
+        border: 1px solid transparent;
         border-radius: var(--md-sys-shape-corner-full);
         background-color: var(--md-sys-color-primary);
         color: var(--md-sys-color-on-primary);
         font-size: var(--md-sys-typescale-label-large-size);
         font-weight: 600;
         cursor: pointer;
+        transition: background-color var(--md-sys-motion-duration-short)
+          var(--md-sys-motion-easing-standard);
+      }
+      .perm-btn:hover {
+        background-color: var(--md-sys-color-primary-hover);
       }
       .perm-status {
         margin: 0;
         font-size: var(--md-sys-typescale-body-small-size);
-        color: var(--md-sys-color-primary);
+        color: var(--md-sys-color-secondary);
       }
       .perm-status--error {
         color: var(--md-sys-color-error);
@@ -59,10 +82,12 @@
   </head>
   <body>
     <main class="perm-card">
-      <h1 class="perm-title">Enable Microphone Access</h1>
+      <span class="perm-logo-halo" aria-hidden="true">
+        <img src="../assets/facilitator-logo.svg" alt="" width="36" height="36" />
+      </span>
+      <h1 class="perm-title">Enable Microphone</h1>
       <p class="perm-desc">
-        Chrome requires granting microphone access once from a standard tab so the AI Facilitator
-        can capture your voice separately from Google Meet audio.
+        Grant microphone access once so your voice is captured separately from Google Meet audio.
       </p>
       <button id="grant-btn" type="button" class="perm-btn">Allow Microphone</button>
       <p id="status-text" class="perm-status" role="status" aria-live="polite"></p>

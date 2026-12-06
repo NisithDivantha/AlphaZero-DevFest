@@ -78,10 +78,9 @@ export function AskMeetingTab({
             <span className="empty-state-icon" aria-hidden="true">
               <ChatIcon size={22} />
             </span>
-            <h2 className="empty-state-title">Ask anything about this call</h2>
+            <h2 className="empty-state-title">Ask This Meeting</h2>
             <p className="empty-state-desc">
-              Ask in English, සිංහල, or Singlish (e.g., &ldquo;Action items monawada?&rdquo;). Every
-              answer is grounded in your meeting transcript with citations.
+              Ask in English, සිංහල, or Singlish.
             </p>
           </div>
         ) : (
