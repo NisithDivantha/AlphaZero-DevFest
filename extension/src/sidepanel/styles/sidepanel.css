@@ -975,6 +975,83 @@
   color: var(--md-sys-color-on-surface);
 }
 
+.setting-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background-color: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-border);
+}
+
+.setting-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.setting-toggle-title {
+  font-size: var(--md-sys-typescale-body-small-size);
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+
+.setting-toggle-desc {
+  font-size: var(--md-sys-typescale-label-small-size);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.m3-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-border-hover);
+  background-color: var(--md-sys-color-surface-container-highest);
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.m3-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.m3-switch:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.m3-switch--on {
+  background-color: var(--md-sys-color-primary);
+  border-color: transparent;
+}
+
+.m3-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background-color: var(--md-sys-color-on-surface-variant);
+  transform: translateX(0);
+  transition:
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.m3-switch--on .m3-switch-thumb {
+  background-color: var(--md-sys-color-on-primary);
+  transform: translateX(16px);
+}
+
 /* =========================================================================
  * Empty States
  * ========================================================================= */

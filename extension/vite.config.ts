@@ -5,6 +5,9 @@ import manifest from './manifest.json';
 
 export default defineConfig({
   plugins: [react(), crx({ manifest })],
+  worker: {
+    format: 'es',
+  },
   build: {
     target: 'es2022',
     rollupOptions: {

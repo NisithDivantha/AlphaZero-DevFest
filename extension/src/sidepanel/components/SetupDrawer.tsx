@@ -9,6 +9,8 @@ interface SetupDrawerProps {
   onRemoveAgendaTopic: (index: number) => void;
   keywordsInput: string;
   onChangeKeywordsInput: (next: string) => void;
+  noiseReductionEnabled: boolean;
+  onToggleNoiseReduction: (enabled: boolean) => void;
   disabled?: boolean;
   variant?: 'embedded' | 'compact';
   stepNumber?: number;
@@ -22,6 +24,8 @@ export function SetupDrawer({
   onRemoveAgendaTopic,
   keywordsInput,
   onChangeKeywordsInput,
+  noiseReductionEnabled,
+  onToggleNoiseReduction,
   disabled = false,
   variant = 'compact',
   stepNumber = 2,
@@ -40,6 +44,7 @@ export function SetupDrawer({
     (title.trim().length > 0 && title.trim() !== 'Google Meet Session');
 
   const summaryParts: string[] = [];
+  if (noiseReductionEnabled) summaryParts.push('Noise filter');
   if (agendaTopics.length > 0) summaryParts.push(`${agendaTopics.length} agenda`);
   if (keywordCount > 0) summaryParts.push(`${keywordCount} keywords`);
   const summaryText = summaryParts.join(' · ');
@@ -162,6 +167,26 @@ export function SetupDrawer({
               disabled={disabled}
               onChange={(e) => onChangeKeywordsInput(e.target.value)}
             />
+          </div>
+
+          <div className="setting-toggle-row">
+            <div className="setting-toggle-copy">
+              <span className="setting-toggle-title">Mic noise reduction</span>
+              <span className="setting-toggle-desc">
+                RNNoise neural filter for your local mic
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={noiseReductionEnabled}
+              aria-label="Toggle microphone noise reduction"
+              className={`m3-switch${noiseReductionEnabled ? ' m3-switch--on' : ''}`}
+              disabled={disabled}
+              onClick={() => onToggleNoiseReduction(!noiseReductionEnabled)}
+            >
+              <span className="m3-switch-thumb" />
+            </button>
           </div>
         </div>
       )}

@@ -19,8 +19,12 @@ import type {
   TrackType,
   TranscriptSegment,
 } from '../shared/messages';
+import rnnoiseWorkletUrl from './rnnoiseWorklet?worker&url';
 
 const CHUNK_DURATION_MS = 15_000;
+const VAD_SPEECH_PROBABILITY_THRESHOLD = 0.45;
+const VAD_MIN_DENOISED_RMS = 0.008;
+const VAD_SLICE_HANGOVER_MS = 550;
 const PREFERRED_MIME_TYPES = [
   'audio/webm;codecs=opus',
   'audio/webm',
@@ -65,6 +69,9 @@ class IndependentTrackRecorder {
   private isRunning = false;
   private isMuted = false;
   private hadUnmutedAudioInSlice = true;
+  private useVadGating = false;
+  private hadSpeechInSlice = true;
+  private lastSpeechDetectedAtMs = 0;
   private chunkRecorder: MediaRecorder | null = null;
   private chunkTimer: number | null = null;
   private fullRecorder: MediaRecorder | null = null;
@@ -78,6 +85,7 @@ class IndependentTrackRecorder {
     apiBaseUrl: string;
     startedAtMs: number;
     initialMuted?: boolean;
+    useVadGating?: boolean;
     statsReporter: UploadStatsReporter;
   }) {
     this.track = params.track;
@@ -88,6 +96,8 @@ class IndependentTrackRecorder {
     this.mimeType = selectSupportedMimeType();
     this.isMuted = Boolean(params.initialMuted);
     this.hadUnmutedAudioInSlice = !this.isMuted;
+    this.useVadGating = Boolean(params.useVadGating) && this.track === 'local';
+    this.hadSpeechInSlice = !this.useVadGating && !this.isMuted;
     this.statsReporter = params.statsReporter;
   }
 
@@ -95,6 +105,24 @@ class IndependentTrackRecorder {
     this.isMuted = muted;
     if (!muted) {
       this.hadUnmutedAudioInSlice = true;
+      if (!this.useVadGating) {
+        this.hadSpeechInSlice = true;
+      }
+    }
+  }
+
+  public setVadGatingEnabled(enabled: boolean): void {
+    this.useVadGating = enabled && this.track === 'local';
+    if (!this.useVadGating && !this.isMuted) {
+      this.hadSpeechInSlice = true;
+    }
+  }
+
+  public reportSpeechActivity(vadScore: number, rms: number): void {
+    if (this.isMuted) return;
+    if (vadScore >= VAD_SPEECH_PROBABILITY_THRESHOLD && rms >= VAD_MIN_DENOISED_RMS) {
+      this.hadSpeechInSlice = true;
+      this.lastSpeechDetectedAtMs = Date.now();
     }
   }
 
@@ -124,6 +152,10 @@ class IndependentTrackRecorder {
     );
     const sliceParts: Blob[] = [];
     this.hadUnmutedAudioInSlice = !this.isMuted;
+    // Preserve speech across 15s slice boundary via short hangover window
+    this.hadSpeechInSlice = this.useVadGating
+      ? !this.isMuted && Date.now() - this.lastSpeechDetectedAtMs <= VAD_SLICE_HANGOVER_MS
+      : !this.isMuted;
 
     const recorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
     this.chunkRecorder = recorder;
@@ -135,7 +167,9 @@ class IndependentTrackRecorder {
     };
 
     recorder.onstop = () => {
-      const shouldUpload = this.track === 'remote' || this.hadUnmutedAudioInSlice;
+      const hasValidLocalAudio =
+        this.hadUnmutedAudioInSlice && (!this.useVadGating || this.hadSpeechInSlice);
+      const shouldUpload = this.track === 'remote' || hasValidLocalAudio;
       if (shouldUpload && sliceParts.length > 0) {
         const chunkBlob = new Blob(sliceParts, { type: this.mimeType });
         if (chunkBlob.size > 512) {
@@ -268,11 +302,15 @@ class IndependentTrackRecorder {
 class DualStreamAudioController {
   private audioContext: AudioContext | null = null;
   private localAudioContext: AudioContext | null = null;
+  private localHighPassFilter: BiquadFilterNode | null = null;
+  private rnnoiseNode: AudioWorkletNode | null = null;
   private localGainNode: GainNode | null = null;
   private remoteRecorder: IndependentTrackRecorder | null = null;
   private localRecorder: IndependentTrackRecorder | null = null;
   private localStream: MediaStream | null = null;
   private localUserMuted = false;
+  private noiseReductionEnabled = true;
+  private rnnoiseReady = false;
   private isCapturing = false;
   private currentSessionId = '';
   private clipsSent = 0;
@@ -331,6 +369,20 @@ class DualStreamAudioController {
     this.localRecorder?.setMuted(muted);
   }
 
+  public setNoiseReductionEnabled(enabled: boolean): void {
+    this.noiseReductionEnabled = enabled;
+    if (this.localHighPassFilter && this.localAudioContext) {
+      this.localHighPassFilter.frequency.setValueAtTime(
+        enabled ? 85 : 10,
+        this.localAudioContext.currentTime,
+      );
+    }
+    if (this.rnnoiseNode) {
+      this.rnnoiseNode.port.postMessage({ type: 'set_bypass', bypass: !enabled });
+    }
+    this.localRecorder?.setVadGatingEnabled(enabled && this.rnnoiseReady);
+  }
+
   public async startCapture(params: {
     streamId: string;
     mediaSource: 'tab' | 'desktop';
@@ -338,6 +390,7 @@ class DualStreamAudioController {
     apiBaseUrl: string;
     startedAtMs: number;
     localUserMuted?: boolean;
+    noiseReductionEnabled?: boolean;
   }): Promise<void> {
     if (this.isCapturing) {
       await this.teardownStreamsOnly();
@@ -345,6 +398,8 @@ class DualStreamAudioController {
 
     this.currentSessionId = params.sessionId;
     this.localUserMuted = Boolean(params.localUserMuted);
+    this.noiseReductionEnabled = params.noiseReductionEnabled ?? true;
+    this.rnnoiseReady = false;
     this.clipsSent = 0;
     this.inFlightClips = 0;
     this.totalTokensUsed = 0;
@@ -430,27 +485,90 @@ class DualStreamAudioController {
         video: false,
       });
 
-      // Apply the latest mute state (may have been updated via OFFSCREEN_SET_LOCAL_MIC_MUTED
-      // while getUserMedia was resolving). Route through a dedicated GainNode mute gate so
-      // muted periods produce guaranteed digital silence on every browser/OS audio stack,
-      // while remaining completely isolated from the remote tab audio stream.
+      // Apply the latest mute & noise-reduction state (may have been updated while getUserMedia
+      // was resolving). Route through an isolated 48 kHz local Web Audio graph:
+      //   localSource -> highPassFilter (85 Hz) -> RNNoise AudioWorklet -> mute GainNode -> localDest
+      // Completely isolated from the remote Meet tab stream (no mono mixing).
       const mutedNow = this.localUserMuted;
+      const nrEnabledNow = this.noiseReductionEnabled;
       for (const track of localStream.getAudioTracks()) {
         track.enabled = !mutedNow;
       }
       this.localStream = localStream;
 
-      const localAudioContext = new AudioContext();
+      const localAudioContext = new AudioContext({ sampleRate: 48_000 });
       const localSource = localAudioContext.createMediaStreamSource(localStream);
+
+      const highPassFilter = localAudioContext.createBiquadFilter();
+      highPassFilter.type = 'highpass';
+      highPassFilter.frequency.setValueAtTime(
+        nrEnabledNow ? 85 : 10,
+        localAudioContext.currentTime,
+      );
+      highPassFilter.Q.setValueAtTime(0.707, localAudioContext.currentTime);
+
       const localGainNode = localAudioContext.createGain();
       localGainNode.gain.setValueAtTime(mutedNow ? 0 : 1, localAudioContext.currentTime);
       const localDest = localAudioContext.createMediaStreamDestination();
-      localSource.connect(localGainNode);
+
+      localSource.connect(highPassFilter);
+
+      let workletLoaded = false;
+      try {
+        const resolvedWorkletUrl =
+          rnnoiseWorkletUrl.startsWith('http://') ||
+          rnnoiseWorkletUrl.startsWith('https://') ||
+          rnnoiseWorkletUrl.startsWith('chrome-extension://')
+            ? rnnoiseWorkletUrl
+            : chrome.runtime.getURL(rnnoiseWorkletUrl.replace(/^\//, ''));
+        await localAudioContext.audioWorklet.addModule(resolvedWorkletUrl);
+        const rnnoiseNode = new AudioWorkletNode(localAudioContext, 'rnnoise-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          processorOptions: {
+            bypass: !nrEnabledNow,
+          },
+        });
+
+        rnnoiseNode.port.onmessage = (
+          event: MessageEvent<
+            | { type: 'ready'; ok: boolean; error?: string }
+            | { type: 'vad'; vad: number; rms: number }
+          >,
+        ) => {
+          const msg = event.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'ready') {
+            this.rnnoiseReady = Boolean(msg.ok);
+            this.localRecorder?.setVadGatingEnabled(this.noiseReductionEnabled && this.rnnoiseReady);
+          } else if (msg.type === 'vad') {
+            this.localRecorder?.reportSpeechActivity(msg.vad, msg.rms);
+          }
+        };
+
+        highPassFilter.connect(rnnoiseNode);
+        rnnoiseNode.connect(localGainNode);
+        this.rnnoiseNode = rnnoiseNode;
+        this.rnnoiseReady = true;
+        workletLoaded = true;
+      } catch {
+        // Graceful fallback: pure Web Audio DSP (high-pass + low-pass + gentle dynamics)
+        const lowPass = localAudioContext.createBiquadFilter();
+        lowPass.type = 'lowpass';
+        lowPass.frequency.setValueAtTime(7500, localAudioContext.currentTime);
+        highPassFilter.connect(lowPass);
+        lowPass.connect(localGainNode);
+        this.rnnoiseNode = null;
+        this.rnnoiseReady = false;
+      }
+
       localGainNode.connect(localDest);
       if (localAudioContext.state === 'suspended') {
         await localAudioContext.resume();
       }
       this.localAudioContext = localAudioContext;
+      this.localHighPassFilter = highPassFilter;
       this.localGainNode = localGainNode;
 
       this.localRecorder = new IndependentTrackRecorder({
@@ -460,6 +578,7 @@ class DualStreamAudioController {
         apiBaseUrl: params.apiBaseUrl,
         startedAtMs: params.startedAtMs,
         initialMuted: mutedNow,
+        useVadGating: nrEnabledNow && workletLoaded,
         statsReporter,
       });
       this.localRecorder.start();
@@ -501,6 +620,17 @@ class DualStreamAudioController {
       this.localRecorder ? this.localRecorder.stopAndGetFullRecording() : Promise.resolve(null),
     ]);
 
+    if (this.rnnoiseNode) {
+      try {
+        this.rnnoiseNode.port.postMessage({ type: 'destroy' });
+        this.rnnoiseNode.disconnect();
+      } catch {
+        // Ignore worklet teardown errors
+      }
+      this.rnnoiseNode = null;
+    }
+    this.rnnoiseReady = false;
+    this.localHighPassFilter = null;
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
         track.stop();
@@ -585,6 +715,17 @@ class DualStreamAudioController {
       this.remoteRecorder?.stopAndGetFullRecording(),
       this.localRecorder?.stopAndGetFullRecording(),
     ]);
+    if (this.rnnoiseNode) {
+      try {
+        this.rnnoiseNode.port.postMessage({ type: 'destroy' });
+        this.rnnoiseNode.disconnect();
+      } catch {
+        // Ignore worklet teardown errors
+      }
+      this.rnnoiseNode = null;
+    }
+    this.rnnoiseReady = false;
+    this.localHighPassFilter = null;
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
         track.stop();
@@ -630,6 +771,7 @@ chrome.runtime.onMessage.addListener(
               apiBaseUrl: message.apiBaseUrl,
               startedAtMs: message.startedAtMs,
               localUserMuted: message.localUserMuted,
+              noiseReductionEnabled: message.noiseReductionEnabled,
             });
             sendResponse({ ok: true });
           } catch (error) {
@@ -649,6 +791,12 @@ chrome.runtime.onMessage.addListener(
 
       case 'OFFSCREEN_SET_LOCAL_MIC_MUTED': {
         controller.setLocalMicMuted(message.muted);
+        sendResponse({ ok: true });
+        return;
+      }
+
+      case 'OFFSCREEN_SET_NOISE_REDUCTION': {
+        controller.setNoiseReductionEnabled(message.enabled);
         sendResponse({ ok: true });
         return;
       }

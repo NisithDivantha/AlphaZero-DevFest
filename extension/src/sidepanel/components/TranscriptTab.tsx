@@ -47,6 +47,8 @@ interface TranscriptTabProps {
   isUploadingDemo: boolean;
   insightLanguage: InsightLanguage;
   onChangeInsightLanguage: (lang: InsightLanguage) => void;
+  noiseReductionEnabled: boolean;
+  onToggleNoiseReduction: (enabled: boolean) => void;
   meetingTitle: string;
   onChangeTitle: (next: string) => void;
   agendaTopics: string[];
@@ -194,6 +196,8 @@ export function TranscriptTab({
   isUploadingDemo,
   insightLanguage,
   onChangeInsightLanguage,
+  noiseReductionEnabled,
+  onToggleNoiseReduction,
   meetingTitle,
   onChangeTitle,
   agendaTopics,
@@ -347,6 +351,7 @@ export function TranscriptTab({
     (meetingTitle.trim().length > 0 && meetingTitle.trim() !== "Google Meet Session");
 
   const setupSummaryParts: string[] = [insightLanguage];
+  if (noiseReductionEnabled) setupSummaryParts.push("Noise filter");
   if (meetingTitle.trim() && meetingTitle.trim() !== "Google Meet Session") {
     setupSummaryParts.push(meetingTitle.trim());
   }
@@ -579,6 +584,8 @@ export function TranscriptTab({
             onRemoveAgendaTopic={onRemoveAgendaTopic}
             keywordsInput={keywordsInput}
             onChangeKeywordsInput={onChangeKeywordsInput}
+            noiseReductionEnabled={noiseReductionEnabled}
+            onToggleNoiseReduction={onToggleNoiseReduction}
             disabled={isUploadingDemo}
           />
           {speakersPanelNode}
@@ -732,6 +739,23 @@ export function TranscriptTab({
                     disabled={isUploadingDemo}
                     onChange={(e) => onChangeKeywordsInput(e.target.value)}
                   />
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div className="setting-toggle-copy">
+                    <span className="setting-toggle-title">Mic noise reduction</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={noiseReductionEnabled}
+                    aria-label="Toggle microphone noise reduction"
+                    className={`m3-switch${noiseReductionEnabled ? " m3-switch--on" : ""}`}
+                    disabled={isUploadingDemo}
+                    onClick={() => onToggleNoiseReduction(!noiseReductionEnabled)}
+                  >
+                    <span className="m3-switch-thumb" />
+                  </button>
                 </div>
               </div>
 

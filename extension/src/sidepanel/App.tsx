@@ -51,6 +51,7 @@ type ActiveTab = 'transcript' | 'facilitator' | 'ask';
 type ThemeMode = 'dark' | 'light';
 
 const THEME_STORAGE_KEY = 'facilitatorTheme';
+const NOISE_REDUCTION_STORAGE_KEY = 'facilitatorNoiseReduction';
 const PULSE_AUTO_REFRESH_MS = 60_000;
 
 function mergeTranscriptSegments(
@@ -88,6 +89,7 @@ function mergeUniqueSpeakers(...lists: Array<Array<string | null | undefined> | 
 
 export default function App(): ReactElement {
   const [theme, setTheme] = useState<ThemeMode>('dark');
+  const [noiseReductionEnabled, setNoiseReductionEnabled] = useState(true);
   const [insightLanguage, setInsightLanguage] = useState<InsightLanguage>('English');
   const [activeTab, setActiveTab] = useState<ActiveTab>('transcript');
 
@@ -164,19 +166,40 @@ export default function App(): ReactElement {
     [],
   );
 
-  // Load persisted theme preference (default Google Meet Dark)
+  // Load persisted theme & noise reduction preferences
   useEffect(() => {
     void (async () => {
       try {
-        const stored = await chrome.storage.local.get(THEME_STORAGE_KEY);
+        const stored = await chrome.storage.local.get([
+          THEME_STORAGE_KEY,
+          NOISE_REDUCTION_STORAGE_KEY,
+        ]);
         const savedTheme = stored[THEME_STORAGE_KEY];
         if (savedTheme === 'light' || savedTheme === 'dark') {
           setTheme(savedTheme);
+        }
+        if (typeof stored[NOISE_REDUCTION_STORAGE_KEY] === 'boolean') {
+          setNoiseReductionEnabled(stored[NOISE_REDUCTION_STORAGE_KEY]);
         }
       } catch {
         // Ignore storage unavailable outside extension context
       }
     })();
+  }, []);
+
+  const handleToggleNoiseReduction = useCallback((nextEnabled: boolean) => {
+    setNoiseReductionEnabled(nextEnabled);
+    try {
+      void chrome.storage.local.set({ [NOISE_REDUCTION_STORAGE_KEY]: nextEnabled });
+    } catch {
+      // Ignore outside extension context
+    }
+    void chrome.runtime
+      .sendMessage({
+        type: 'SET_NOISE_REDUCTION',
+        enabled: nextEnabled,
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -664,6 +687,7 @@ export default function App(): ReactElement {
         sessionId: created.session_id,
         apiBaseUrl: DEFAULT_API_BASE_URL,
         localSpeakerName: created.local_speaker_name,
+        noiseReductionEnabled,
       })) as StartRecordingResponse | undefined;
 
       if (!startResp?.ok) {
@@ -863,7 +887,7 @@ export default function App(): ReactElement {
     !isStoppingOrFinalizing &&
     (isOnMeetTab || recordingState === 'recording') &&
     !localUserMuted;
-  const micMeter = useLocalMicMeter(shouldMonitorLocalMic);
+  const micMeter = useLocalMicMeter(shouldMonitorLocalMic, noiseReductionEnabled);
 
   const effectiveActiveSpeakers = useMemo(() => {
     if (isStoppingOrFinalizing) return [];
@@ -1108,6 +1132,8 @@ export default function App(): ReactElement {
             isUploadingDemo={isUploadingDemo}
             insightLanguage={insightLanguage}
             onChangeInsightLanguage={setInsightLanguage}
+            noiseReductionEnabled={noiseReductionEnabled}
+            onToggleNoiseReduction={handleToggleNoiseReduction}
             meetingTitle={meetingTitle}
             onChangeTitle={(next) => {
               setMeetingTitle(next);

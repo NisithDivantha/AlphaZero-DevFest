@@ -102,6 +102,7 @@ export interface RecordingStatusSnapshot {
   clipsSent?: number;
   inFlightClips?: number;
   totalTokensUsed?: number;
+  noiseReductionEnabled?: boolean;
 }
 
 /* =========================================================================
@@ -114,6 +115,11 @@ export type SidePanelToBackgroundMessage =
       sessionId: string;
       apiBaseUrl: string;
       localSpeakerName: string;
+      noiseReductionEnabled?: boolean;
+    }
+  | {
+      type: 'SET_NOISE_REDUCTION';
+      enabled: boolean;
     }
   | {
       type: 'STOP_RECORDING';
@@ -135,6 +141,7 @@ export type BackgroundToOffscreenMessage =
       localSpeakerName: string;
       startedAtMs: number;
       localUserMuted?: boolean;
+      noiseReductionEnabled?: boolean;
     }
   | {
       type: 'OFFSCREEN_STOP_CAPTURE';
@@ -145,6 +152,10 @@ export type BackgroundToOffscreenMessage =
   | {
       type: 'OFFSCREEN_SET_LOCAL_MIC_MUTED';
       muted: boolean;
+    }
+  | {
+      type: 'OFFSCREEN_SET_NOISE_REDUCTION';
+      enabled: boolean;
     };
 
 export type BackgroundToContentMessage =

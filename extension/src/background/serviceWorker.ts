@@ -39,6 +39,7 @@ interface StoredSessionState {
   clipsSent: number;
   inFlightClips: number;
   totalTokensUsed: number;
+  noiseReductionEnabled: boolean;
 }
 
 const DEFAULT_SESSION_STATE: StoredSessionState = {
@@ -58,6 +59,7 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   clipsSent: 0,
   inFlightClips: 0,
   totalTokensUsed: 0,
+  noiseReductionEnabled: true,
 };
 
 function mergeSpeakerNames(...lists: Array<Array<string | null | undefined> | undefined>): string[] {
@@ -379,6 +381,7 @@ async function handleStartRecording(
   sessionId: string,
   apiBaseUrl: string,
   localSpeakerName: string,
+  noiseReductionEnabled?: boolean,
 ): Promise<StartRecordingResponse> {
   const current = await getSessionState();
   if (current.state !== 'idle') {
@@ -438,6 +441,9 @@ async function handleStartRecording(
     const initialLocalUserMuted =
       freshSnapshot?.localUserMuted ?? (await getSessionState()).localUserMuted;
 
+    const effectiveNoiseReduction =
+      noiseReductionEnabled ?? (await getSessionState()).noiseReductionEnabled;
+
     await setSessionState({
       state: 'recording',
       finalizationStage: null,
@@ -447,6 +453,7 @@ async function handleStartRecording(
       startedAtMs,
       micEnabled: true,
       localUserMuted: initialLocalUserMuted,
+      noiseReductionEnabled: effectiveNoiseReduction,
       activeSpeakers: [],
       detectedSpeakers: [],
       isOverlap: false,
@@ -470,6 +477,7 @@ async function handleStartRecording(
       localSpeakerName,
       startedAtMs,
       localUserMuted: initialLocalUserMuted,
+      noiseReductionEnabled: effectiveNoiseReduction,
     };
     await chrome.runtime.sendMessage(offscreenMsg);
 
@@ -631,8 +639,24 @@ chrome.runtime.onMessage.addListener(
             message.sessionId,
             message.apiBaseUrl,
             message.localSpeakerName,
+            message.noiseReductionEnabled,
           );
           sendResponse(result);
+        })();
+        return true;
+      }
+
+      case 'SET_NOISE_REDUCTION': {
+        void (async () => {
+          await setSessionState({ noiseReductionEnabled: message.enabled });
+          if (await hasOffscreenDocument()) {
+            const nrMsg: BackgroundToOffscreenMessage = {
+              type: 'OFFSCREEN_SET_NOISE_REDUCTION',
+              enabled: message.enabled,
+            };
+            void chrome.runtime.sendMessage(nrMsg).catch(() => {});
+          }
+          sendResponse({ ok: true });
         })();
         return true;
       }
@@ -669,6 +693,7 @@ chrome.runtime.onMessage.addListener(
             clipsSent: current.clipsSent,
             inFlightClips: current.inFlightClips,
             totalTokensUsed: current.totalTokensUsed,
+            noiseReductionEnabled: current.noiseReductionEnabled,
           };
           sendResponse(snapshot);
         })();
