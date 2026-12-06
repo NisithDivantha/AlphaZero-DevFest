@@ -330,16 +330,38 @@ class GeminiService:
         normalized_mime = (mime_type or "audio/webm").split(";")[0].strip()
         audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=normalized_mime)
 
-        response = client.models.generate_content(
-            model=self.transcribe_model,
-            contents=[audio_part, prompt],
-            config=types.GenerateContentConfig(
-                system_instruction=TRANSCRIPTION_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=_ChunkTranscriptionLLM,
-                temperature=0.1,
-            ),
+        response_config = types.GenerateContentConfig(
+            system_instruction=TRANSCRIPTION_SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=_ChunkTranscriptionLLM,
+            temperature=0.1,
         )
+
+        try:
+            response = client.models.generate_content(
+                model=self.transcribe_model,
+                contents=[audio_part, prompt],
+                config=response_config,
+            )
+        except Exception as exc:
+            if (
+                self.transcribe_model != self.reasoning_model
+                and ("404" in str(exc) or "NOT_FOUND" in str(exc))
+            ):
+                logger.warning(
+                    "Model '%s' unavailable (%s); falling back to '%s'.",
+                    self.transcribe_model,
+                    exc,
+                    self.reasoning_model,
+                )
+                self.transcribe_model = self.reasoning_model
+                response = client.models.generate_content(
+                    model=self.reasoning_model,
+                    contents=[audio_part, prompt],
+                    config=response_config,
+                )
+            else:
+                raise
 
         parsed = (
             response.parsed

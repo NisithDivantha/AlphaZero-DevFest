@@ -26,7 +26,7 @@ from app.models.schemas import (
 from app.services.gemini_service import GeminiService
 from app.services.session_store import MeetingSession, SessionStore
 
-load_dotenv()
+load_dotenv(override=True)
 
 app = FastAPI(
     title="Bilingual Google Meet AI Facilitator API",
