@@ -292,6 +292,12 @@ def _language_directive(output_language: InsightLanguage) -> str:
     )
 
 
+def _resolve_thinking_level(raw: str | None) -> types.ThinkingLevel:
+    """Resolve an env/config thinking level string into a valid ThinkingLevel enum."""
+    normalized = (raw or "HIGH").strip().upper()
+    return getattr(types.ThinkingLevel, normalized, types.ThinkingLevel.HIGH)
+
+
 class GeminiService:
     """Wrapper over google-genai for transcription, facilitator pulses, Q&A, and finalization."""
 
@@ -301,6 +307,7 @@ class GeminiService:
         api_key: str | None = None,
         transcribe_model: str | None = None,
         reasoning_model: str | None = None,
+        finalize_thinking_level: str | None = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.reasoning_model = (
@@ -313,6 +320,9 @@ class GeminiService:
             or os.getenv("TRANSCRIBE_MODEL", "").strip()
         )
         self.transcribe_model = configured_transcribe or self.reasoning_model
+        self.finalize_thinking_level = _resolve_thinking_level(
+            finalize_thinking_level or os.getenv("FINALIZE_THINKING_LEVEL", "HIGH")
+        )
         self.last_usage_tokens: int = 0
         self._client: genai.Client | None = None
 
@@ -668,16 +678,43 @@ class GeminiService:
 
             contents.append(prompt)
 
-            response = client.models.generate_content(
-                model=self.reasoning_model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=FINALIZE_SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                    response_schema=_FinalizationLLM,
-                    temperature=0.2,
+            finalize_config = types.GenerateContentConfig(
+                system_instruction=FINALIZE_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_schema=_FinalizationLLM,
+                temperature=0.2,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=self.finalize_thinking_level,
                 ),
             )
+
+            try:
+                response = client.models.generate_content(
+                    model=self.reasoning_model,
+                    contents=contents,
+                    config=finalize_config,
+                )
+            except Exception as exc:
+                err_text = str(exc).lower()
+                if "thinking" in err_text and ("400" in err_text or "invalid" in err_text):
+                    logger.warning(
+                        "Model '%s' rejected thinking_level=%s (%s); retrying with default.",
+                        self.reasoning_model,
+                        self.finalize_thinking_level.name,
+                        exc,
+                    )
+                    response = client.models.generate_content(
+                        model=self.reasoning_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=FINALIZE_SYSTEM_PROMPT,
+                            response_mime_type="application/json",
+                            response_schema=_FinalizationLLM,
+                            temperature=0.2,
+                        ),
+                    )
+                else:
+                    raise
 
             parsed = (
                 response.parsed
