@@ -128,9 +128,23 @@ class CaptionSession:
             self._store.get_intervals_for_window,
             self._meeting.session_id, event.start_sec, event.end_sec, 0.0,
         )
-        return resolve_speakers_in_window(
+        speakers, overlap = resolve_speakers_in_window(
             intervals, event.start_sec, event.end_sec, exclude=[local_name]
         )
+        if not speakers:
+            # During screen sharing Meet may hide remote tile highlights; in a 1-on-1 call
+            # with a single known remote participant, attribute to them instead of "Remote".
+            fresh = await asyncio.to_thread(self._store.get_session, self._meeting.session_id)
+            participants = fresh.participants if fresh is not None else self._meeting.participants
+            excluded = {local_name.strip().casefold(), "you", "remote", "unknown"}
+            remotes = [
+                p.strip()
+                for p in participants
+                if p.strip() and p.strip().casefold() not in excluded
+            ]
+            if len(remotes) == 1:
+                return [remotes[0]], False
+        return speakers, overlap
 
     def _persist(self, event: CaptionEvent, speakers: list[str], overlap: bool) -> None:
         fallback = (

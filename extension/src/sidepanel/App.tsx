@@ -144,16 +144,22 @@ export default function App(): ReactElement {
   ]);
 
   const allDetectedSpeakers = useMemo(() => {
+    const isGenericSpeaker = (name: string): boolean =>
+      /^(remote|unknown|speaker\s+\d+)$/i.test(name.trim());
+
     const transcriptSpeakers: string[] = [];
     for (const seg of session.segments) {
-      transcriptSpeakers.push(seg.speaker);
       if (seg.overlap_speakers.length > 0) {
-        transcriptSpeakers.push(...seg.overlap_speakers);
+        for (const name of seg.overlap_speakers) {
+          if (!isGenericSpeaker(name)) transcriptSpeakers.push(name);
+        }
+      } else if (seg.speaker && !seg.speaker.includes(' + ') && !isGenericSpeaker(seg.speaker)) {
+        transcriptSpeakers.push(seg.speaker);
       }
     }
     return mergeUniqueSpeakers(
-      session.detectedSpeakers,
-      effectiveActiveSpeakers,
+      session.detectedSpeakers.filter((name) => !isGenericSpeaker(name)),
+      effectiveActiveSpeakers.filter((name) => !isGenericSpeaker(name)),
       transcriptSpeakers,
     );
   }, [effectiveActiveSpeakers, session.detectedSpeakers, session.segments]);

@@ -319,7 +319,10 @@ class ChannelStream:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.warning("%s live receiver failed", self._channel, exc_info=True)
+            if self._stopped:
+                logger.debug("%s live receiver closed during stop", self._channel)
+            else:
+                logger.warning("%s live receiver failed", self._channel, exc_info=True)
             if handle is self._current:
                 self._conn_dead = True
         else:

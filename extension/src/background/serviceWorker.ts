@@ -132,9 +132,9 @@ async function ensureOffscreenDocument(): Promise<void> {
   }
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_DOCUMENT_PATH,
-    reasons: [chrome.offscreen.Reason.USER_MEDIA],
+    reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.AUDIO_PLAYBACK],
     justification:
-      'Capture Google Meet tab audio and local microphone as two separate streams for live bilingual transcription.',
+      'Capture Google Meet tab audio (with playback loopback) and local microphone as two separate streams for live bilingual transcription.',
   });
 }
 

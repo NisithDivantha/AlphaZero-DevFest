@@ -128,6 +128,137 @@ class DualStreamAudioController {
   private localUserMuted = false;
   private noiseReductionEnabled = true;
   private isCapturing = false;
+  private captureGeneration = 0;
+  private captureStartedAtMs = 0;
+  private localMicAcquiredAtMs = 0;
+  private localRecoveryInFlight = false;
+  private localRecoveryTimestamps: number[] = [];
+
+  private async acquireLocalMicStream(useBrowserAec: boolean): Promise<MediaStream> {
+    return navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: useBrowserAec,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+  }
+
+  private attachLocalTrackRecovery(stream: MediaStream, generation: number): void {
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        if (!this.isCapturing || generation !== this.captureGeneration) {
+          return;
+        }
+        void this.recoverLocalMicrophone(generation);
+      };
+    }
+  }
+
+  /**
+   * Automatically re-acquires the local microphone if Chromium/PipeWire/OS unexpectedly
+   * ends the MediaStreamTrack mid-meeting, seamlessly re-wiring localSource into the
+   * existing local Web Audio graph so live captions and full recording continue uninterrupted.
+   */
+  private async recoverLocalMicrophone(generation: number): Promise<void> {
+    if (this.localRecoveryInFlight || !this.isCapturing || generation !== this.captureGeneration) {
+      return;
+    }
+
+    const now = Date.now();
+    this.localRecoveryTimestamps = this.localRecoveryTimestamps.filter((ts) => now - ts < 60_000);
+    if (this.localRecoveryTimestamps.length >= 6) {
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'MIC_RECOVERY_EXHAUSTED',
+        message: 'Local microphone stream ended repeatedly. Check your microphone connection.',
+      });
+      return;
+    }
+    this.localRecoveryTimestamps.push(now);
+    this.localRecoveryInFlight = true;
+
+    // An early drop (<60s after acquisition) on Linux/PipeWire is commonly triggered by
+    // Chromium's WebRTC AEC loopback conflicting with tabCapture playback; fall back to
+    // raw AGC capture and let our RNNoise AudioWorklet + HPF handle noise suppression.
+    const droppedEarly = now - this.localMicAcquiredAtMs < 60_000;
+    const retryDelaysMs = [150, 500, 1500];
+
+    try {
+      let recoveredStream: MediaStream | null = null;
+      for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+        if (!this.isCapturing || generation !== this.captureGeneration) {
+          return;
+        }
+        const useBrowserAec = !droppedEarly && attempt === 0;
+        try {
+          recoveredStream = await this.acquireLocalMicStream(useBrowserAec);
+          break;
+        } catch {
+          // Retry with backoff
+        }
+      }
+
+      if (!recoveredStream) {
+        return;
+      }
+
+      if (!this.isCapturing || generation !== this.captureGeneration) {
+        for (const track of recoveredStream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+
+      const previousStream = this.localStream;
+      this.localStream = recoveredStream;
+      this.localMicAcquiredAtMs = Date.now();
+      for (const track of recoveredStream.getAudioTracks()) {
+        track.enabled = !this.localUserMuted;
+      }
+      this.attachLocalTrackRecovery(recoveredStream, generation);
+
+      if (this.localAudioContext && this.localHighPassFilter) {
+        if (this.localAudioContext.state === 'suspended') {
+          await tryResumeAudioContext(this.localAudioContext, 800);
+        }
+        if (this.localSource) {
+          try {
+            this.localSource.disconnect();
+          } catch {
+            // Ignore disconnect errors on ended source
+          }
+        }
+        const nextSource = this.localAudioContext.createMediaStreamSource(recoveredStream);
+        nextSource.connect(this.localHighPassFilter);
+        this.localSource = nextSource;
+      } else if (this.captionSocket) {
+        // Fallback path when localAudioContext was unavailable: re-tap the recovered stream
+        const previousTap = this.localTap;
+        this.localTap = null;
+        await previousTap?.stop();
+        if (this.isCapturing && generation === this.captureGeneration) {
+          this.localTap = await this.startCaptionTap(
+            'local',
+            recoveredStream,
+            this.captureStartedAtMs,
+            false,
+          );
+        }
+      }
+
+      if (previousStream && previousStream !== recoveredStream) {
+        for (const track of previousStream.getTracks()) {
+          track.onended = null;
+          track.stop();
+        }
+      }
+    } finally {
+      this.localRecoveryInFlight = false;
+    }
+  }
 
   private createCaptionSocket(params: {
     sessionId: string;
@@ -158,12 +289,43 @@ class DualStreamAudioController {
     channel: CaptionChannel,
     stream: MediaStream,
     startedAtMs: number,
+    registerChannel = true,
+  ): Promise<PcmTap | null> {
+    const socket = this.captionSocket;
+    if (!socket) return null;
+    if (registerChannel) {
+      socket.addChannel(channel, (Date.now() - startedAtMs) / 1000);
+    }
+    try {
+      return await PcmTap.start(stream, pcmFramerWorkletUrl, (pcm) => socket.push(channel, pcm));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'unknown error';
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'CAPTIONS_TAP_FAILED',
+        message: `Live captions unavailable for the ${channel} audio: ${reason}`,
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Tap an AudioNode directly inside an already-running AudioContext (used for the denoised
+   * local mic graph so audio stays on a single clock without a cross-context MediaStream hop).
+   */
+  private async startCaptionTapFromNode(
+    channel: CaptionChannel,
+    context: AudioContext,
+    sourceNode: AudioNode,
+    startedAtMs: number,
   ): Promise<PcmTap | null> {
     const socket = this.captionSocket;
     if (!socket) return null;
     socket.addChannel(channel, (Date.now() - startedAtMs) / 1000);
     try {
-      return await PcmTap.start(stream, pcmFramerWorkletUrl, (pcm) => socket.push(channel, pcm));
+      return await PcmTap.attachToNode(context, sourceNode, pcmFramerWorkletUrl, (pcm) =>
+        socket.push(channel, pcm),
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'unknown error';
       sendToBackground({
@@ -227,6 +389,11 @@ class DualStreamAudioController {
       await this.teardownStreamsOnly();
     }
 
+    this.captureGeneration += 1;
+    const generation = this.captureGeneration;
+    this.captureStartedAtMs = params.startedAtMs;
+    this.localRecoveryTimestamps = [];
+    this.localRecoveryInFlight = false;
     this.localUserMuted = Boolean(params.localUserMuted);
     this.noiseReductionEnabled = params.noiseReductionEnabled ?? true;
 
@@ -302,14 +469,8 @@ class DualStreamAudioController {
     let micEnabled = false;
     let micWarning: string | undefined;
     try {
-      const localStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
+      const localStream = await this.acquireLocalMicStream(true);
+      this.localMicAcquiredAtMs = Date.now();
 
       // Apply the latest mute & noise-reduction state (may have been updated while getUserMedia
       // was resolving). Route through an isolated 48 kHz local Web Audio graph:
@@ -320,6 +481,7 @@ class DualStreamAudioController {
       for (const track of localStream.getAudioTracks()) {
         track.enabled = !mutedNow;
       }
+      this.attachLocalTrackRecovery(localStream, generation);
       this.localStream = localStream;
 
       let recorderStream: MediaStream = localStream;
@@ -419,8 +581,17 @@ class DualStreamAudioController {
       });
       this.localRecorder.start();
       micEnabled = true;
-      // The tap hears what the recorder hears: denoised, and silent while the mic is muted.
-      this.localTap = await this.startCaptionTap('local', recorderStream, params.startedAtMs);
+      // Tap directly from localGainNode inside localAudioContext when active so Chrome never
+      // stalls across a MediaStreamAudioDestinationNode -> second AudioContext boundary.
+      this.localTap =
+        this.localAudioContext && this.localGainNode
+          ? await this.startCaptionTapFromNode(
+              'local',
+              this.localAudioContext,
+              this.localGainNode,
+              params.startedAtMs,
+            )
+          : await this.startCaptionTap('local', recorderStream, params.startedAtMs);
     } catch {
       micEnabled = false;
       micWarning =
@@ -448,6 +619,7 @@ class DualStreamAudioController {
     outputLanguage: InsightLanguage;
   }): Promise<void> {
     this.isCapturing = false;
+    this.captureGeneration += 1;
     sendToBackground({
       type: 'FINALIZATION_PROGRESS',
       sessionId: params.sessionId,
@@ -555,6 +727,7 @@ class DualStreamAudioController {
 
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
+        track.onended = null;
         track.stop();
       }
     }
@@ -582,6 +755,7 @@ class DualStreamAudioController {
 
   private async teardownStreamsOnly(): Promise<void> {
     this.isCapturing = false;
+    this.captureGeneration += 1;
     await this.stopCaptions(500);
     await Promise.all([
       this.remoteRecorder?.stopAndGetFullRecording(),
