@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from app.services.live_captions import LiveConnection, LiveEvent
 
@@ -44,6 +44,7 @@ class GeminiLiveConnection:
     def __init__(self, manager: Any, session: Any) -> None:
         self._manager = manager
         self._session = session
+        self._ended = False
         self._closed = False
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -52,18 +53,30 @@ class GeminiLiveConnection:
         )
 
     async def end_audio(self) -> None:
+        if self._closed or self._ended:
+            return
+        self._ended = True
         await self._session.send_realtime_input(audio_stream_end=True)
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         """Yield events until the connection fails or is closed.
 
-        The SDK's ``receive()`` stops at each turn boundary, so it is re-entered. A closed
-        socket raises ``APIError``, which the caller treats as a dead connection.
+        The SDK's ``receive()`` stops at each turn boundary, so it is re-entered unless
+        ``end_audio()`` has already signalled the final turn. Closing the socket causes a
+        blocked ``receive()`` to raise ``APIError`` (code 1000); when ``close()`` triggered
+        it, exit cleanly instead of surfacing an error.
         """
         while not self._closed:
-            async for message in self._session.receive():
-                for event in translate_message(message):
-                    yield event
+            try:
+                async for message in self._session.receive():
+                    for event in translate_message(message):
+                        yield event
+            except errors.APIError:
+                if self._closed:
+                    return
+                raise
+            if self._ended:
+                return
 
     async def close(self) -> None:
         if self._closed:

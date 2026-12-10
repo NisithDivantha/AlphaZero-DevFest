@@ -372,3 +372,15 @@ def test_stop_flushes_audio_signals_end_closes_and_ignores_later_audio() -> None
         assert len(h.conn.frames) == 3
 
     run(scenario)
+
+
+def test_stop_uses_stop_flush_timeout_instead_of_retire_timeout() -> None:
+    async def scenario() -> None:
+        h = Harness()
+        stream = h.make(retire_timeout_sec=10.0, stop_flush_timeout_sec=0.05)
+        stream.push_audio(FRAME)
+        await settle()
+        await asyncio.wait_for(stream.stop(), timeout=0.5)
+        assert h.conn.ended and h.conn.closed
+
+    run(scenario)

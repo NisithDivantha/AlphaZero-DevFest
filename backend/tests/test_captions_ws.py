@@ -295,3 +295,39 @@ def test_cleanup_survives_cancellation_of_the_handler() -> None:
         await asyncio.wait_for(completed.wait(), timeout=2.0)  # cleanup was not abandoned
 
     asyncio.run(scenario())
+
+
+def test_stop_ignores_client_disconnected_when_closing_websocket(tmp_path: Path) -> None:
+    import json
+
+    from uvicorn.protocols.utils import ClientDisconnected
+
+    from app.captions_ws import serve_captions
+
+    class DisconnectingWebSocket:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self._incoming = [
+                {"type": "websocket.receive", "text": json.dumps({"type": "start"})},
+                {"type": "websocket.receive", "text": json.dumps({"type": "stop"})},
+            ]
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> dict[str, Any]:
+            return self._incoming.pop(0)
+
+        async def send_json(self, data: dict[str, Any]) -> None:
+            self.sent.append(data)
+
+        async def close(self) -> None:
+            raise ClientDisconnected()
+
+    store = SessionStore(Database(tmp_path / "t.db"))
+    meeting = store.create_session(title="Sync", local_speaker_name="Dilan")
+    cfg = LiveConfig(retire_timeout_sec=0.05, stop_flush_timeout_sec=0.05, stop_timeout_sec=1.0)
+    ws = DisconnectingWebSocket()
+
+    asyncio.run(serve_captions(ws, meeting, ScriptedEngine(), store, cfg))  # type: ignore[arg-type]
+    assert {"type": "ready"} in ws.sent

@@ -122,3 +122,49 @@ def test_config_mirrors_the_probe_and_caps_vocabulary() -> None:
 def test_language_hints_are_passed_through() -> None:
     engine = GeminiLiveEngine(lambda: SimpleNamespace(), language_codes=["si-LK", "en-US"])
     assert engine.build_config([]).input_audio_transcription.language_codes == ["si-LK", "en-US"]
+
+
+def test_close_suppresses_api_error_from_closing_socket() -> None:
+    closed_signal = asyncio.Event()
+
+    class BlockingSession:
+        async def send_realtime_input(self, **_kwargs) -> None:
+            return None
+
+        async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+            await closed_signal.wait()
+            raise errors.APIError(1000, {"error": {"message": "1000 None."}})
+            yield  # pragma: no cover
+
+    class ClosingManager:
+        async def __aexit__(self, *_exc) -> None:
+            closed_signal.set()
+
+    async def scenario() -> None:
+        conn = GeminiLiveConnection(ClosingManager(), BlockingSession())
+        collected: list[LiveEvent] = []
+
+        async def consume() -> None:
+            async for event in conn.events():
+                collected.append(event)
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0)
+        await conn.close()
+        await asyncio.wait_for(task, timeout=1.0)
+        assert collected == []
+
+    asyncio.run(scenario())
+
+
+def test_end_audio_stops_reentering_receive_after_turn_completes() -> None:
+    async def scenario() -> None:
+        session = FakeSession([[message(final="done.")], [message(final="never reached")]])
+        conn = GeminiLiveConnection(FakeManager(), session)
+        await conn.end_audio()
+        await conn.end_audio()  # idempotent
+        seen = [event async for event in conn.events()]
+        assert seen == [LiveEvent("final", "done.")]
+        assert len(session.sent) == 1
+
+    asyncio.run(scenario())

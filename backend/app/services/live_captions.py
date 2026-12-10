@@ -83,6 +83,7 @@ class LiveConfig:
     quiet_sec: float = 1.2  # no text change for this long counts as a quiet moment
     rotation_retry_sec: float = 5.0
     retire_timeout_sec: float = 8.0  # wait this long for an old session's last final
+    stop_flush_timeout_sec: float = 2.0  # wait this long on stop before closing the live session
     first_interim_lag_sec: float = 1.5  # estimated delay between speech start and first text
     queue_frames: int = 600  # about 60 s of 100 ms frames buffered while reconnecting
     reconnect_delays_sec: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
@@ -182,15 +183,16 @@ class ChannelStream:
             done, _ = await asyncio.wait({self._pump_task}, timeout=self._cfg.stop_timeout_sec)
             if not done:
                 self._pump_task.cancel()
+        flush_timeout = min(self._cfg.retire_timeout_sec, self._cfg.stop_flush_timeout_sec)
         current = self._current
         if current is not None:
             with contextlib.suppress(Exception):
                 await current.conn.end_audio()
             if current.receiver is not None:
-                await asyncio.wait({current.receiver}, timeout=self._cfg.retire_timeout_sec)
+                await asyncio.wait({current.receiver}, timeout=flush_timeout)
             await self._close_handle(current)
         if self._background:  # let retiring sessions deliver their last events
-            await asyncio.wait(set(self._background), timeout=self._cfg.retire_timeout_sec)
+            await asyncio.wait(set(self._background), timeout=flush_timeout)
         for task in list(self._background):
             task.cancel()
         await asyncio.gather(*self._background, return_exceptions=True)

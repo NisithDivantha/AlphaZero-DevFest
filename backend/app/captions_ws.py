@@ -16,7 +16,6 @@ Server -> client (JSON)
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Annotated
@@ -61,7 +60,10 @@ async def serve_captions(
         if code in reported:
             return
         reported.add(code)
-        await websocket.send_json({"type": "error", "code": code, "message": message})
+        try:
+            await websocket.send_json({"type": "error", "code": code, "message": message})
+        except Exception:
+            logger.debug("Dropping error %s: client is gone", code)
 
     try:
         while True:
@@ -77,8 +79,10 @@ async def serve_captions(
                 break
     finally:
         await _stop_shielded(session)
-    with contextlib.suppress(RuntimeError):  # already closed by the client
+    try:
         await websocket.close()
+    except Exception:
+        logger.debug("Captions websocket already closed before server close", exc_info=True)
 
 
 async def _on_frame(session: CaptionSession, frame: bytes, report: Report) -> None:
