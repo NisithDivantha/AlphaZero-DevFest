@@ -502,6 +502,13 @@ async function handleStartRecording(
     });
     const initialLocalUserMuted =
       freshSnapshot?.localUserMuted ?? (await getSessionState()).localUserMuted;
+    const initialMutedSpeakers = freshSnapshot?.mutedSpeakers ?? [];
+    const initialSpeakers = freshSnapshot?.speakers ?? [];
+    const initialParticipants = mergeSpeakerNames(
+      freshSnapshot?.participants,
+      initialSpeakers,
+      freshSnapshot?.localUserName ? [freshSnapshot.localUserName] : [],
+    );
 
     const effectiveNoiseReduction =
       noiseReductionEnabled ?? (await getSessionState()).noiseReductionEnabled;
@@ -515,11 +522,23 @@ async function handleStartRecording(
       startedAtMs,
       micEnabled: true,
       localUserMuted: initialLocalUserMuted,
+      ...(freshSnapshot?.localUserName ? { localUserName: freshSnapshot.localUserName } : {}),
       noiseReductionEnabled: effectiveNoiseReduction,
-      activeSpeakers: [],
-      detectedSpeakers: [],
-      isOverlap: false,
+      activeSpeakers: initialSpeakers,
+      detectedSpeakers: initialParticipants,
+      mutedSpeakers: initialMutedSpeakers,
+      isOverlap: Boolean(freshSnapshot?.isOverlap),
       captionState: 'idle',
+    });
+
+    broadcastToSidePanel({
+      type: 'ACTIVE_SPEAKERS_LIVE',
+      speakers: initialSpeakers,
+      isOverlap: Boolean(freshSnapshot?.isOverlap),
+      localUserName: freshSnapshot?.localUserName,
+      localUserMuted: initialLocalUserMuted,
+      participants: initialParticipants,
+      mutedSpeakers: initialMutedSpeakers,
     });
 
     await sendToMeetTab(activeTab.id, {

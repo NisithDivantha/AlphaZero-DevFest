@@ -53,6 +53,7 @@ export interface MeetingSessionState {
   captionState: CaptionConnectionState;
 
   segments: TranscriptSegment[];
+  liveSegments: TranscriptSegment[];
   finalizedCaptionRevision: number;
   pulse: FacilitatorPulse | null;
   agendaItems: AgendaItem[];
@@ -86,6 +87,7 @@ const INITIAL_SESSION_STATE: MeetingSessionState = {
   captionState: 'idle',
 
   segments: [],
+  liveSegments: [],
   finalizedCaptionRevision: 0,
   pulse: null,
   agendaItems: [],
@@ -200,7 +202,7 @@ function sessionReducer(
           !/^(remote|unknown|speaker\s+\d+)$/i.test(key)
         );
       });
-      const remoteFallback = knownRemotes.length === 1 ? knownRemotes[0] : 'Remote';
+      const remoteFallback = knownRemotes.length === 1 ? knownRemotes[0] : 'Unknown';
       return {
         ...state,
         finalizedCaptionRevision:
@@ -241,7 +243,11 @@ function sessionReducer(
         ? state
         : { ...state, isOnMeetTab: action.isOnMeetTab };
 
-    case 'FINALIZATION_COMPLETE':
+    case 'FINALIZATION_COMPLETE': {
+      const preservedLive =
+        action.report.live_transcript && action.report.live_transcript.length > 0
+          ? action.report.live_transcript
+          : state.segments;
       return {
         ...state,
         finalReport: action.report,
@@ -251,6 +257,7 @@ function sessionReducer(
           action.report.clean_transcript.length > 0
             ? action.report.clean_transcript
             : state.segments,
+        liveSegments: preservedLive,
         agendaItems:
           action.report.facilitator.agenda_updates.length > 0
             ? action.report.facilitator.agenda_updates
@@ -260,6 +267,7 @@ function sessionReducer(
         activeSpeakers: [],
         isLiveOverlap: false,
       };
+    }
 
     case 'FATAL_ERROR':
       return {
@@ -286,6 +294,7 @@ function sessionReducer(
         sessionId: action.sessionId,
         agendaItems: action.agenda,
         segments: [],
+        liveSegments: [],
         finalizedCaptionRevision: 0,
         detectedSpeakers: [],
         captionState: 'idle',

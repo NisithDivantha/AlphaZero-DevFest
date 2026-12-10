@@ -48,7 +48,7 @@ load_dotenv(override=True)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="Bilingual Google Meet AI Facilitator API",
+    title="SyncScribe API",
     version="0.1.0",
     description=(
         "Dual-stream English, Sinhala, and Sinhala-English code-switched "

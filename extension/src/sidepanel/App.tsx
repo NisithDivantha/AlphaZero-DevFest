@@ -173,10 +173,23 @@ export default function App(): ReactElement {
     showSnackbar,
   });
 
-  const handleSelectCitation = useCallback((citation: AskCitation) => {
-    setHighlightedCitation({ citation, nonce: Date.now() });
-    setActiveTab('transcript');
-  }, []);
+  const showFinalTranscript =
+    !isStoppingOrFinalizing &&
+    session.recordingState === 'idle' &&
+    !session.isUploadingDemo &&
+    session.segments.length > 0;
+
+  const handleSelectCitation = useCallback(
+    (citation: AskCitation) => {
+      if (!showFinalTranscript) {
+        showSnackbar('Full transcript will appear once the meeting ends.');
+        return;
+      }
+      setHighlightedCitation({ citation, nonce: Date.now() });
+      setActiveTab('transcript');
+    },
+    [showFinalTranscript, showSnackbar],
+  );
 
   const handleEnableMic = useCallback(() => {
     void requestMicPermission();
@@ -225,6 +238,7 @@ export default function App(): ReactElement {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         hasStartedFacilitator={hasStartedFacilitator}
+        showFinalTranscript={showFinalTranscript}
         transcriptCount={session.segments.length}
         actionItemCount={session.pulse?.action_items.length ?? 0}
       />
@@ -240,6 +254,7 @@ export default function App(): ReactElement {
         {activeTab === 'transcript' && (
           <TranscriptTab
             segments={session.segments}
+            liveSegments={session.liveSegments}
             activeSpeakers={effectiveActiveSpeakers}
             detectedSpeakers={allDetectedSpeakers}
             mutedSpeakers={effectiveMutedSpeakers}

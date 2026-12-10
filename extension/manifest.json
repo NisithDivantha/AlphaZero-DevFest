@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Meet AI Facilitator (English & Sinhala)",
+  "name": "SyncScribe",
   "version": "0.1.0",
   "description": "Bilingual Google Meet AI Facilitator supporting English, Sinhala, and Sinhala-English code-switching with live transcription, overlap detection, and facilitator insights.",
   "permissions": [
@@ -27,7 +27,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Open Bilingual Meet AI Facilitator",
+    "default_title": "Open SyncScribe",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",

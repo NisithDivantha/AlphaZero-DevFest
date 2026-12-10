@@ -1,5 +1,5 @@
 import { memo, type ReactElement } from 'react';
-import { ChatIcon, ChecklistIcon, LockIcon, TranscriptIcon } from './Icons';
+import { ChatIcon, ChecklistIcon, LiveVoiceIcon, LockIcon, TranscriptIcon } from './Icons';
 
 export type ActiveTab = 'transcript' | 'facilitator' | 'ask';
 
@@ -7,6 +7,7 @@ interface TabSwitcherProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   hasStartedFacilitator: boolean;
+  showFinalTranscript: boolean;
   transcriptCount: number;
   actionItemCount: number;
 }
@@ -15,6 +16,7 @@ export const TabSwitcher = memo(function TabSwitcher({
   activeTab,
   onSelectTab,
   hasStartedFacilitator,
+  showFinalTranscript,
   transcriptCount,
   actionItemCount,
 }: TabSwitcherProps): ReactElement {
@@ -28,9 +30,11 @@ export const TabSwitcher = memo(function TabSwitcher({
           className={`m3-tab${activeTab === 'transcript' ? ' m3-tab--active' : ''}`}
           onClick={() => onSelectTab('transcript')}
         >
-          <TranscriptIcon size={15} />
-          <span>Transcript</span>
-          {transcriptCount > 0 && <span className="tab-badge">{transcriptCount}</span>}
+          {showFinalTranscript ? <TranscriptIcon size={15} /> : <LiveVoiceIcon size={15} />}
+          <span>{showFinalTranscript ? 'Transcript' : 'Live'}</span>
+          {showFinalTranscript && transcriptCount > 0 && (
+            <span className="tab-badge">{transcriptCount}</span>
+          )}
         </button>
 
         <button

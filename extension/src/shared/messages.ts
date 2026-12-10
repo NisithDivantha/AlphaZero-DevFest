@@ -82,6 +82,7 @@ export interface FinalMeetingReport {
   title: string;
   facilitator: FacilitatorPulse;
   clean_transcript: TranscriptSegment[];
+  live_transcript?: TranscriptSegment[];
   follow_up_email: string;
   markdown_export: string;
   /** Non-fatal problems, e.g. an audio chunk that could not be transcribed. */
