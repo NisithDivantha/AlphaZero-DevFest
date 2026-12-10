@@ -192,7 +192,7 @@ def test_remote_overlap_is_reported_with_all_names(env: Env) -> None:
     assert segment.speaker == "Amal + Bimal" and segment.overlap_speakers == ["Amal", "Bimal"]
 
 
-def test_remote_caption_without_dom_data_falls_back_to_remote(env: Env) -> None:
+def test_remote_caption_without_dom_data_falls_back_to_unknown(env: Env) -> None:
     session_id = env.new_session()
     env.engine.script = {1: [LiveEvent("final", "who said this")]}
     with env.client.websocket_connect(env.url(session_id)) as ws:
@@ -203,7 +203,7 @@ def test_remote_caption_without_dom_data_falls_back_to_remote(env: Env) -> None:
         ws.send_json({"type": "stop"})
         read_until_closed(ws)
     assert final["speakers"] == []
-    assert env.store.get_transcript(session_id)[0].speaker == "Remote"
+    assert env.store.get_transcript(session_id)[0].speaker == "Unknown"
 
 
 def test_protocol_errors_are_reported_once_without_dropping_the_connection(env: Env) -> None:

@@ -73,7 +73,7 @@ export function captionToSegment(
   caption: CaptionMessage,
   localSpeakerName: string,
 ): TranscriptSegment {
-  const fallback = caption.channel === 'local' ? localSpeakerName : 'Remote';
+  const fallback = caption.channel === 'local' ? localSpeakerName : 'Unknown';
   return {
     id: caption.utterance_id,
     timestamp_sec: caption.start_sec,

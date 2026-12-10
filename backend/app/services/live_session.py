@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 SendJson = Callable[[dict[str, Any]], Awaitable[None]]
 CHANNELS: tuple[Channel, ...] = ("local", "remote")
-UNKNOWN_REMOTE_SPEAKER = "Remote"
+UNKNOWN_REMOTE_SPEAKER = "Unknown"
 
 
 class CaptionSessionError(RuntimeError):
