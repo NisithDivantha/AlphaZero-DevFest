@@ -3,6 +3,8 @@
  * across Side Panel, Service Worker, Offscreen Document, and Meet Content Script.
  */
 
+import type { CaptionConnectionState, CaptionMessage } from './captions';
+
 export type TrackType = 'local' | 'remote';
 
 export type InsightLanguage = 'English' | 'Sinhala' | 'Bilingual';
@@ -31,6 +33,13 @@ export interface TranscriptSegment {
   text: string;
   is_overlap: boolean;
   overlap_speakers: string[];
+  /** Set on the final transcript only. */
+  end_sec?: number | null;
+  confidence?: number | null;
+  speaker_source?: 'local-track' | 'fused' | 'dom-only' | 'diarization-only' | null;
+  speaker_label?: string | null;
+  /** Frontend only: a live caption still being recognised; replaced by its final version. */
+  interim?: boolean;
 }
 
 export interface ActionItem {
@@ -75,6 +84,8 @@ export interface FinalMeetingReport {
   clean_transcript: TranscriptSegment[];
   follow_up_email: string;
   markdown_export: string;
+  /** Non-fatal problems, e.g. an audio chunk that could not be transcribed. */
+  warnings?: string[];
 }
 
 export interface SessionCreateResponse {
@@ -99,10 +110,9 @@ export interface RecordingStatusSnapshot {
   localUserName: string | null;
   localUserMuted?: boolean;
   isOnMeetTab?: boolean;
-  clipsSent?: number;
-  inFlightClips?: number;
-  totalTokensUsed?: number;
   noiseReductionEnabled?: boolean;
+  /** State of the live-caption connection, so a reopened side panel can show it. */
+  captionState?: CaptionConnectionState;
 }
 
 /* =========================================================================
@@ -197,22 +207,21 @@ export type OffscreenToBackgroundMessage =
       warning?: string;
     }
   | {
-      type: 'TRANSCRIPT_SEGMENTS_RECEIVED';
+      type: 'CAPTION_UPDATE';
       sessionId: string;
-      segments: TranscriptSegment[];
-      track: TrackType;
+      caption: CaptionMessage;
     }
   | {
-      type: 'TRANSCRIPTION_STATS_UPDATED';
+      type: 'CAPTION_STATUS';
       sessionId: string;
-      clipsSent: number;
-      inFlightClips: number;
-      totalTokensUsed: number;
+      state: CaptionConnectionState;
     }
   | {
       type: 'FINALIZATION_PROGRESS';
       sessionId: string;
       stage: Exclude<FinalizationStage, null>;
+      /** Optional human-readable progress, e.g. "Transcribing audio (2 of 3)". */
+      detail?: string;
     }
   | {
       type: 'FINALIZATION_COMPLETE';
@@ -249,17 +258,14 @@ export type BackgroundToSidePanelMessage =
       warning?: string;
     }
   | {
-      type: 'TRANSCRIPT_SEGMENTS_RECEIVED';
+      type: 'CAPTION_UPDATE';
       sessionId: string;
-      segments: TranscriptSegment[];
-      track: TrackType;
+      caption: CaptionMessage;
     }
   | {
-      type: 'TRANSCRIPTION_STATS_UPDATED';
+      type: 'CAPTION_STATUS';
       sessionId: string;
-      clipsSent: number;
-      inFlightClips: number;
-      totalTokensUsed: number;
+      state: CaptionConnectionState;
     }
   | {
       type: 'ACTIVE_SPEAKERS_LIVE';
@@ -274,6 +280,8 @@ export type BackgroundToSidePanelMessage =
       type: 'FINALIZATION_PROGRESS';
       sessionId: string;
       stage: Exclude<FinalizationStage, null>;
+      /** Optional human-readable progress, e.g. "Transcribing audio (2 of 3)". */
+      detail?: string;
     }
   | {
       type: 'FINALIZATION_COMPLETE';

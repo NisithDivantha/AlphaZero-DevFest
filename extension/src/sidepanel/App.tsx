@@ -226,6 +226,7 @@ export default function App(): ReactElement {
       <TransitionBanner
         recordingState={session.recordingState}
         finalizationStage={session.finalizationStage}
+        finalizationDetail={session.finalizationDetail}
         isUploadingDemo={session.isUploadingDemo}
       />
 
@@ -241,9 +242,7 @@ export default function App(): ReactElement {
             localSpeakerName={session.localSpeakerName}
             localUserMuted={session.localUserMuted}
             micMeter={micMeter}
-            clipsSent={session.clipsSent}
-            inFlightClips={session.inFlightClips}
-            totalTokensUsed={session.totalTokensUsed}
+            captionState={session.captionState}
             isLiveOverlap={effectiveIsOverlap}
             isRecording={session.recordingState === 'recording'}
             isStoppingOrFinalizing={isStoppingOrFinalizing}

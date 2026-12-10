@@ -1411,23 +1411,6 @@
   overflow: hidden;
 }
 
-.live-stat-item strong {
-  color: var(--md-sys-color-on-surface);
-  font-weight: 600;
-}
-
-.live-stat-sep {
-  opacity: 0.5;
-  flex-shrink: 0;
-}
-
-.live-stat-sending {
-  color: var(--md-sys-color-secondary);
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .transcript-activity-slot {
   height: 40px;
   min-height: 40px;
@@ -2099,4 +2082,30 @@
   font-size: var(--md-sys-typescale-body-small-size);
   font-weight: 300;
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.transcript-warnings ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+/* Live captions: text still being recognised, replaced in place by its final version. */
+.transcript-interim {
+  opacity: 0.6;
+  font-style: italic;
+}
+
+.caption-status--live {
+  color: var(--md-sys-color-primary, currentColor);
+}
+
+.caption-status--connecting,
+.caption-status--reconnecting {
+  opacity: 0.75;
+}
+
+.caption-status--offline {
+  color: var(--md-sys-color-error, #b3261e);
 }

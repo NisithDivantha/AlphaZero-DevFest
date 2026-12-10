@@ -1,3 +1,4 @@
+import type { CaptionConnectionState } from "../../shared/captions";
 import {
   useCallback,
   useEffect,
@@ -35,9 +36,7 @@ interface TranscriptTabProps {
   localSpeakerName: string;
   localUserMuted: boolean;
   micMeter: LocalMicMeterState;
-  clipsSent: number;
-  inFlightClips: number;
-  totalTokensUsed: number;
+  captionState: CaptionConnectionState;
   isLiveOverlap: boolean;
   isRecording: boolean;
   isStoppingOrFinalizing: boolean;
@@ -80,6 +79,14 @@ function getInitials(name: string): string {
   return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
 }
 
+const CAPTION_STATE_LABELS: Record<CaptionConnectionState, string> = {
+  idle: "Live captions off",
+  connecting: "Connecting live captions…",
+  live: "Live captions on",
+  reconnecting: "Reconnecting live captions…",
+  offline: "Live captions unavailable",
+};
+
 interface GroupedTranscriptBubble {
   id: string;
   segmentIds: string[];
@@ -87,9 +94,16 @@ interface GroupedTranscriptBubble {
   track: TranscriptSegment["track"];
   startTimestampSec: number;
   endTimestampSec: number;
-  texts: string[];
+  parts: TranscriptPart[];
   isOverlap: boolean;
   overlapSpeakers: string[];
+}
+
+/** A piece of bubble text; interim pieces are live captions still being recognised. */
+interface TranscriptPart {
+  id: string;
+  text: string;
+  interim: boolean;
 }
 
 function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscriptBubble[] {
@@ -102,7 +116,7 @@ function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscr
     if (last && last.speaker.trim().toLowerCase() === speakerKey && last.track === seg.track) {
       last.segmentIds.push(seg.id);
       last.endTimestampSec = Math.max(last.endTimestampSec, seg.timestamp_sec);
-      last.texts.push(seg.text);
+      last.parts.push({ id: seg.id, text: seg.text, interim: Boolean(seg.interim) });
       if (seg.is_overlap) {
         last.isOverlap = true;
         for (const s of seg.overlap_speakers) {
@@ -119,7 +133,7 @@ function groupConsecutiveSegments(segments: TranscriptSegment[]): GroupedTranscr
         track: seg.track,
         startTimestampSec: seg.timestamp_sec,
         endTimestampSec: seg.timestamp_sec,
-        texts: [seg.text],
+        parts: [{ id: seg.id, text: seg.text, interim: Boolean(seg.interim) }],
         isOverlap: seg.is_overlap,
         overlapSpeakers: [...seg.overlap_speakers],
       });
@@ -212,9 +226,7 @@ export function TranscriptTab({
   localSpeakerName,
   localUserMuted,
   micMeter,
-  clipsSent,
-  inFlightClips,
-  totalTokensUsed,
+  captionState,
   isLiveOverlap,
   isRecording,
   isStoppingOrFinalizing,
@@ -269,8 +281,9 @@ export function TranscriptTab({
   }, []);
 
   const groupedBubbles = useMemo(() => groupConsecutiveSegments(segments), [segments]);
-  const showLiveActivityBubble = isRecording && (activeSpeakers.length > 0 || inFlightClips > 0);
-  const showLiveStats = isRecording || clipsSent > 0 || totalTokensUsed > 0;
+  const hasInterimCaption = useMemo(() => segments.some((seg) => seg.interim), [segments]);
+  const showLiveActivityBubble = isRecording && (activeSpeakers.length > 0 || hasInterimCaption);
+  const showLiveStats = isRecording;
   const showOnboarding = segments.length === 0 && !isRecording && !isStoppingOrFinalizing;
 
   const updateScrollFades = useCallback(() => {
@@ -549,24 +562,10 @@ export function TranscriptTab({
       </div>
 
       {showLiveStats && (
-        <div className="live-stats-row" aria-label="Live transcription stats">
-          <span className="live-stat-item">
-            <strong>{clipsSent}</strong> {clipsSent === 1 ? "clip" : "clips"} sent
+        <div className="live-stats-row" role="status" aria-label="Live caption status">
+          <span className={`caption-status caption-status--${captionState}`}>
+            {CAPTION_STATE_LABELS[captionState]}
           </span>
-          <span className="live-stat-sep" aria-hidden="true">
-            ·
-          </span>
-          <span className="live-stat-item">
-            <strong>{totalTokensUsed.toLocaleString()}</strong> tokens
-          </span>
-          {inFlightClips > 0 && (
-            <>
-              <span className="live-stat-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="live-stat-sending">Sending to Gemini…</span>
-            </>
-          )}
         </div>
       )}
     </section>
@@ -866,7 +865,14 @@ export function TranscriptTab({
                     </time>
                   </div>
 
-                  <p className="transcript-text">{bubble.texts.join(" ")}</p>
+                  <p className="transcript-text">
+                    {bubble.parts.map((part, index) => (
+                      <span key={part.id} className={part.interim ? "transcript-interim" : undefined}>
+                        {index > 0 ? " " : ""}
+                        {part.text}
+                      </span>
+                    ))}
+                  </p>
 
                   {bubble.isOverlap && (
                     <span className="overlap-note">
