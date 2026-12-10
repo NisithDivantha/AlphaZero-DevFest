@@ -5,6 +5,8 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 TrackType = Literal["local", "remote"]
+JobStatus = Literal["queued", "running", "succeeded", "failed"]
+SpeakerSource = Literal["local-track", "fused", "dom-only", "diarization-only"]
 InsightLanguage = Literal["English", "Sinhala", "Bilingual"]
 
 
@@ -27,6 +29,10 @@ class TranscriptSegment(BaseModel):
     text: str
     is_overlap: bool = False
     overlap_speakers: list[str] = Field(default_factory=list)
+    end_sec: float | None = Field(default=None, ge=0.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    speaker_source: SpeakerSource | None = None
+    speaker_label: str | None = None
 
 
 class ActionItem(BaseModel):
@@ -90,6 +96,7 @@ class FinalMeetingReport(BaseModel):
     clean_transcript: list[TranscriptSegment] = Field(default_factory=list)
     follow_up_email: str
     markdown_export: str
+    warnings: list[str] = Field(default_factory=list)
 
 
 class SessionCreateRequest(BaseModel):
@@ -154,3 +161,30 @@ class PulseRequest(BaseModel):
     """Request payload for refreshing the Facilitator Pulse."""
 
     output_language: InsightLanguage = "Bilingual"
+
+
+class JobResponse(BaseModel):
+    """State of a background finalization job (poll until succeeded or failed)."""
+
+    job_id: str
+    session_id: str
+    status: JobStatus
+    stage: str
+    progress_current: int = 0
+    progress_total: int = 0
+    error: str | None = None
+    report: FinalMeetingReport | None = None
+    created_at: str
+    updated_at: str
+
+
+class CaptionStartMessage(BaseModel):
+    """First message on the captions WebSocket: where each channel sits on the session clock."""
+
+    type: Literal["start"]
+    local_offset_sec: float = Field(default=0.0, ge=0.0)
+    remote_offset_sec: float = Field(default=0.0, ge=0.0)
+
+
+class CaptionStopMessage(BaseModel):
+    type: Literal["stop"]
