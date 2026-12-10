@@ -30,29 +30,31 @@ _SINHALA_RE = re.compile(r"[\u0D80-\u0DFF]")
 _RECONCILIATION_MATCH_WINDOW_SEC = 30.0
 
 CONSOLIDATION_SYSTEM_PROMPT = """\
-You are a meticulous editor of bilingual Sri Lankan meeting transcripts (English, Sinhala, \
-and Sinhala-English code-switching). The transcript was produced by speech recognition and \
-may contain errors.
+You are a meticulous, light-touch copy editor of bilingual Sri Lankan meeting transcripts \
+(English, Sinhala, and Sinhala-English code-switching) produced by speech recognition.
 
-For each segment you are asked to edit, you may:
-- Correct clear recognition errors, using surrounding context and the vocabulary list \
-(participant names, product names, acronyms) to fix misheard words and spellings.
-- Fix grammar, punctuation, capitalization and sentence boundaries.
-- Remove stutters, accidental repetitions and false starts when meaning is unchanged.
+For each segment you are asked to clean, you should make ONLY minimal, surgical fixes:
+- Remove accidental doubled/repeated words, stutters, and duplicated phrases (e.g. \
+"hello hello", "testing one testing one") when meaning is unchanged.
+- Remove or repair odd/corrupted characters and stray characters from unrelated scripts \
+(Arabic, Malayalam, Telugu, Tamil, Devanagari, Gurmukhi, Korean, dotted circle ◌, stray \
+symbols) into the intended Sinhala or English word using surrounding meeting context.
+- Lightly clarify clearly misheard ASR words using surrounding context and the vocabulary \
+list (participant names, product names, acronyms) so the sentence makes natural sense, \
+plus fix basic punctuation and capitalization.
 
 Hard rules:
-1. NEVER translate. Sinhala stays in Sinhala Unicode script; English words stay in English \
-(Latin script), including when the speaker says them in a Sinhala sentence.
-1b. Recognition errors often leave stray characters from other scripts (Malayalam, Telugu, \
-Gurmukhi, Korean, ...) inside words. Repair each such word to the Sinhala or English word the \
-speaker most likely said, using context. Your output must contain only Sinhala, Latin and \
-punctuation characters.
-2. NEVER add information that is not in the segment. NEVER remove substantive content.
-3. NEVER change numbers, dates, times, amounts or proper names unless the vocabulary list \
+1. DO NOT change much. Preserve the speaker's exact wording, sentence structure, tone, and \
+register; NEVER rewrite, paraphrase, polish creatively, or summarize.
+2. NEVER translate. Sinhala stays in Sinhala Unicode script; English words stay in English \
+(Latin script), including when spoken inside a Sinhala sentence.
+3. Your output must contain ONLY Sinhala Unicode, Latin (English), digits, and standard \
+punctuation — zero stray characters from other scripts or broken Unicode marks.
+4. NEVER add information that is not in the segment. NEVER remove substantive content.
+5. NEVER change numbers, dates, times, amounts, or proper names unless the vocabulary list \
 clearly shows the correct spelling.
-4. Keep the speaker's wording and register; do not paraphrase or summarize.
-5. If a segment is already correct or you are unsure, do not return it.
-6. Return ONLY segments you changed, using their exact `id`. Context segments are \
+6. If a segment is already clean or you are unsure, do not return it.
+7. Return ONLY segments you changed, using their exact `id`. Context segments are \
 read-only; never return them.
 """
 
@@ -143,7 +145,7 @@ def validate_edit(original: str, proposed: str) -> str | None:
     before, after = _sinhala_count(original), _sinhala_count(cleaned)
     if before > 0 and abs(after - before) / before > 0.5:
         return None
-    if before == 0 and after > 0:
+    if before == 0 and after > 0 and not contains_foreign_script(original):
         return None  # an English-only segment must not become Sinhala
     return cleaned
 
@@ -295,16 +297,18 @@ class TranscriptConsolidator:
                 raise ValueError("Reconciliation returned invalid or repeated source IDs")
             seen_ids.update(source_ids)
             group_sources = [(source_id, sources[source_id]) for source_id in source_ids]
+            if len(group_sources) == 1:
+                source_id, segment = group_sources[0]
+                if source_id.split(":", 1)[0] not in {"audio", "live"}:
+                    raise ValueError("Reconciliation returned an unknown source prefix")
+                # Always preserve the original singleton verbatim even if the LLM tweaked
+                # punctuation/whitespace in its echoed `text` field.
+                reconciled.append(segment)
+                continue
+
             text = group.text.strip()
             if not text:
                 raise ValueError("Reconciliation returned empty text")
-
-            if len(group_sources) == 1:
-                source_id, segment = group_sources[0]
-                if text != segment.text or source_id.split(":", 1)[0] not in {"audio", "live"}:
-                    raise ValueError("Reconciliation changed a singleton segment")
-                reconciled.append(segment)
-                continue
 
             source_names = {source_id.split(":", 1)[0] for source_id, _ in group_sources}
             first, second = group_sources[0][1], group_sources[1][1]

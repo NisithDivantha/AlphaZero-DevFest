@@ -58,6 +58,7 @@ class PipelineResult:
     """Final transcript with an audit trail."""
 
     segments: list[TranscriptSegment]
+    raw_segments: list[TranscriptSegment] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     diagnostics: dict[str, FusionDiagnostics] = field(default_factory=dict)
     edited: int = 0
@@ -148,6 +149,7 @@ class TranscriptPipeline:
                 merged = reconciliation.segments
                 result.warnings.extend(reconciliation.warnings)
 
+        result.raw_segments = list(merged)
         report("consolidating", 0, 0)
         consolidated = self._consolidator.consolidate(
             merged,
@@ -229,7 +231,10 @@ class TranscriptPipeline:
         for idx, chunk in enumerate(chunks):
             shift = recording.start_offset_sec + chunk.offset_sec
             try:
-                raw = self._transcriber.transcribe(chunk.path)
+                try:
+                    raw = self._transcriber.transcribe(chunk.path, diarize=(track == "remote"))  # type: ignore[call-arg]
+                except TypeError:
+                    raw = self._transcriber.transcribe(chunk.path)
             except TranscriptionError as exc:
                 logger.exception("%s chunk %d failed", track, idx)
                 result.warnings.append(

@@ -137,7 +137,7 @@ def test_local_channel_captions_are_attributed_to_the_local_user_and_persisted(e
     assert interim["utterance_id"] == final["utterance_id"]  # same utterance: UI replaces it
     assert (final["channel"], final["text"]) == ("local", "hello there.")
     assert final["speakers"] == ["Dilan"]
-    assert {"Kandy", "Dilan"} <= set(env.engine.vocabularies[0])
+    assert env.engine.vocabularies[0] == ["Kandy"]
 
     [segment] = env.store.get_transcript(session_id)
     assert (segment.track, segment.speaker) == ("local", "Dilan")

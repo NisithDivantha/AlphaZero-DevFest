@@ -50,17 +50,26 @@ def get_gemini_service() -> GeminiService:
     return GeminiService()
 
 
+_DEFAULT_LANGUAGE_CODES = ("en-US", "si-LK")
+
+
+def _parse_language_codes(env_var: str) -> list[str]:
+    raw = os.getenv(env_var, "").strip()
+    if not raw:
+        return list(_DEFAULT_LANGUAGE_CODES)
+    return [code.strip() for code in raw.split(",") if code.strip()]
+
+
 @lru_cache(maxsize=1)
 def get_pipeline() -> TranscriptPipeline:
     gemini = get_gemini_service()
-    raw_codes = os.getenv("TRANSCRIBE_LANGUAGE_CODES", "")
     transcriber = GeminiTranscribeService(
         gemini.get_client,
         model=os.getenv("FINAL_TRANSCRIBE_MODEL", "").strip() or "gemini-3.5-transcribe",
-        language_codes=[code.strip() for code in raw_codes.split(",") if code.strip()],
+        language_codes=_parse_language_codes("TRANSCRIBE_LANGUAGE_CODES"),
         word_timestamps=os.getenv("TRANSCRIBE_WORD_TIMESTAMPS", "true").strip().lower() != "false",
     )
-    consolidation_model = os.getenv("CONSOLIDATION_MODEL", "").strip() or None
+    consolidation_model = os.getenv("CONSOLIDATION_MODEL", "").strip() or "gemini-3.5-flash-lite"
 
     def generate[T: BaseModel](*, system: str, prompt: str, schema: type[T]) -> T:
         return gemini.generate_structured(
@@ -86,11 +95,10 @@ def get_job_runner() -> FinalizeJobRunner:
 
 @lru_cache(maxsize=1)
 def get_live_engine() -> LiveEngine:
-    raw_codes = os.getenv("LIVE_LANGUAGE_CODES", "")
     return GeminiLiveEngine(
         get_gemini_service().get_client,
         model=os.getenv("LIVE_TRANSCRIBE_MODEL", "").strip() or "gemini-3.5-transcribe-live",
-        language_codes=[code.strip() for code in raw_codes.split(",") if code.strip()],
+        language_codes=_parse_language_codes("LIVE_LANGUAGE_CODES"),
     )
 
 

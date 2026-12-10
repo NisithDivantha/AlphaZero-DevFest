@@ -104,6 +104,7 @@ class FinalizeJobRunner:
         local = self._recording(params.local_audio_path, params.local_audio_offset_sec)
         title = (params.title or "").strip() or session.title
 
+        draft_transcript = self._sessions.get_transcript(session.session_id)
         result = self._pipeline.run(
             remote=remote,
             local=local,
@@ -112,11 +113,15 @@ class FinalizeJobRunner:
             vocabulary=[*session.keywords, *session.participants, session.local_speaker_name],
             title=title,
             workdir=workdir,
-            draft_transcript=self._sessions.get_transcript(session.session_id),
+            draft_transcript=draft_transcript,
             on_progress=lambda stage, cur, tot: self._jobs.update_progress(
                 job.job_id, stage, cur, tot
             ),
         )
+
+        # Preserve the original live transcript (or pre-cleanup raw transcript for uploads)
+        # alongside the cleaned version so the UI can let users compare both.
+        preserved_live = list(draft_transcript) if draft_transcript else list(result.raw_segments)
 
         self._jobs.update_progress(job.job_id, "writing_report")
         report = self._reports.generate_final_report(
@@ -127,6 +132,8 @@ class FinalizeJobRunner:
             output_language=params.output_language,
             warnings=result.warnings,
         )
+        if preserved_live and not report.live_transcript:
+            report = report.model_copy(update={"live_transcript": preserved_live})
         logger.info(
             "Finalized %s: %d segments, %d edited, %d rejected, %d warnings",
             job.session_id, len(result.segments), result.edited, result.rejected,

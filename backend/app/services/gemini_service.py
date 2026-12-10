@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 
 from google import genai
 from google.genai import types
@@ -18,6 +19,7 @@ from app.models.schemas import (
     InsightLanguage,
     TranscriptSegment,
 )
+from app.services.gemini_errors import is_transient_error
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +107,7 @@ def drop_if_mostly_foreign_script(text: str) -> str:
     if not non_ws:
         return ""
     foreign = sum(1 for ch in non_ws if _DISALLOWED_SCRIPT_RE.match(ch))
-    return "" if foreign / len(non_ws) >= 0.4 else stripped
+    return "" if foreign / len(non_ws) >= 0.7 else stripped
 
 
 def format_timestamp(seconds: float) -> str:
@@ -217,6 +219,17 @@ def _language_directive(output_language: InsightLanguage) -> str:
     )
 
 
+def _resolve_thinking_level(
+    raw: str | None, default: types.ThinkingLevel
+) -> types.ThinkingLevel:
+    """Resolve a thinking-level string into a valid ``types.ThinkingLevel`` enum."""
+    normalized = (raw or "").strip().upper()
+    if not normalized:
+        return default
+    resolved = getattr(types.ThinkingLevel, normalized, None)
+    return resolved if isinstance(resolved, types.ThinkingLevel) else default
+
+
 class GeminiService:
     """Wrapper over google-genai for transcription, facilitator pulses, Q&A, and finalization."""
 
@@ -226,6 +239,10 @@ class GeminiService:
         api_key: str | None = None,
         transcribe_model: str | None = None,
         reasoning_model: str | None = None,
+        final_report_model: str | None = None,
+        fallback_reasoning_model: str | None = None,
+        facilitator_thinking_level: str | None = None,
+        fast_thinking_level: str | None = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.reasoning_model = (
@@ -233,12 +250,31 @@ class GeminiService:
             or os.getenv("REASONING_MODEL", "").strip()
             or "gemini-3.5-flash-lite"
         )
+        self.final_report_model = (
+            final_report_model
+            or os.getenv("FINAL_REPORT_MODEL", "").strip()
+            or "gemini-3.5-flash-lite"
+        )
+        self.fallback_reasoning_model = (
+            fallback_reasoning_model
+            if fallback_reasoning_model is not None
+            else (os.getenv("FALLBACK_REASONING_MODEL", "").strip() or "gemini-3.5-flash-lite")
+        )
         configured_transcribe = (
             transcribe_model
             or os.getenv("TRANSCRIBE_MODEL", "").strip()
         )
         self.transcribe_model = configured_transcribe or self.reasoning_model
+        self.facilitator_thinking_level = _resolve_thinking_level(
+            facilitator_thinking_level or os.getenv("FACILITATOR_THINKING_LEVEL"),
+            types.ThinkingLevel.HIGH,
+        )
+        self.fast_thinking_level = _resolve_thinking_level(
+            fast_thinking_level or os.getenv("FAST_THINKING_LEVEL"),
+            types.ThinkingLevel.HIGH,
+        )
         self._client: genai.Client | None = None
+        self._model_cooldown_until: dict[str, float] = {}
 
     def get_client(self) -> genai.Client:
         if self._client is not None:
@@ -251,10 +287,89 @@ class GeminiService:
         # The SDK defaults to API version "v1", which does not expose the transcribe and live
         # models or the audio_transcription_config field; those exist only under "v1beta".
         version = os.getenv("GEMINI_API_VERSION", "").strip() or DEFAULT_API_VERSION
+        # Disable the SDK's hidden 5x internal tenacity retry storm on 429/503:
+        # on a 5 RPM Free Tier model (e.g. gemini-4-hydrogen), 5 internal retries burn the
+        # entire minute's quota in a single call before our fallback logic even runs.
         self._client = genai.Client(
-            api_key=key, http_options=types.HttpOptions(api_version=version)
+            api_key=key,
+            http_options=types.HttpOptions(
+                api_version=version,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         )
         return self._client
+
+    def _generate_with_thinking(
+        self,
+        *,
+        model: str,
+        contents: str,
+        system_instruction: str,
+        response_schema: type[BaseModel],
+        temperature: float,
+        thinking_level: types.ThinkingLevel | None,
+    ) -> types.GenerateContentResponse:
+        client = self.get_client()
+        def _call(
+            target_model: str, level: types.ThinkingLevel | None
+        ) -> types.GenerateContentResponse:
+            kwargs: dict[str, object] = {
+                "system_instruction": system_instruction,
+                "response_mime_type": "application/json",
+                "response_schema": response_schema,
+                "temperature": temperature,
+            }
+            if level is not None:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+            try:
+                return client.models.generate_content(
+                    model=target_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**kwargs),  # type: ignore[arg-type]
+                )
+            except Exception as exc:
+                err_text = str(exc).lower()
+                if level is not None and "thinking" in err_text and (
+                    "400" in err_text or "invalid" in err_text or "unsupported" in err_text
+                ):
+                    logger.warning(
+                        "Model '%s' rejected thinking_level=%s (%s); retrying with default.",
+                        target_model,
+                        level.name,
+                        exc,
+                    )
+                    kwargs.pop("thinking_config", None)
+                    return client.models.generate_content(
+                        model=target_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**kwargs),  # type: ignore[arg-type]
+                    )
+                raise
+
+        fallback = self.fallback_reasoning_model
+        now = time.monotonic()
+        if fallback and fallback != model and now < self._model_cooldown_until.get(model, 0.0):
+            logger.info(
+                "Model '%s' is in rate-limit/503 cooldown; using fallback '%s'.",
+                model,
+                fallback,
+            )
+            return _call(fallback, thinking_level)
+
+        try:
+            return _call(model, thinking_level)
+        except Exception as exc:
+            if fallback and fallback != model and is_transient_error(exc):
+                self._model_cooldown_until[model] = time.monotonic() + 60.0
+                logger.warning(
+                    "Model '%s' unavailable/rate-limited (%s); cooling down 60s and falling back "
+                    "to '%s'.",
+                    model,
+                    type(exc).__name__,
+                    fallback,
+                )
+                return _call(fallback, thinking_level)
+            raise
 
     def generate_facilitator_pulse(
         self,
@@ -276,7 +391,6 @@ class GeminiService:
                 language_mix="Waiting for speech",
             )
 
-        client = self.get_client()
         agenda_lines = (
             "\n".join(
                 f"- id={item.id} | covered={item.covered} | topic={item.topic}"
@@ -298,15 +412,13 @@ class GeminiService:
             "Produce the updated FacilitatorPulse JSON."
         )
 
-        response = client.models.generate_content(
+        response = self._generate_with_thinking(
             model=self.reasoning_model,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=FACILITATOR_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=FacilitatorPulse,
-                temperature=0.2,
-            ),
+            system_instruction=FACILITATOR_SYSTEM_PROMPT,
+            response_schema=FacilitatorPulse,
+            temperature=0.2,
+            thinking_level=self.facilitator_thinking_level,
         )
 
         return (
@@ -334,7 +446,6 @@ class GeminiService:
                 language_detected="English",
             )
 
-        client = self.get_client()
         transcript_text = _format_transcript_for_prompt(transcript)
         pulse_summary = (
             latest_pulse.model_dump_json(indent=2)
@@ -351,15 +462,13 @@ class GeminiService:
             "Answer strictly using the transcript and return exact citations."
         )
 
-        response = client.models.generate_content(
+        response = self._generate_with_thinking(
             model=self.reasoning_model,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=QA_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=AskResponse,
-                temperature=0.2,
-            ),
+            system_instruction=QA_SYSTEM_PROMPT,
+            response_schema=AskResponse,
+            temperature=0.2,
+            thinking_level=self.fast_thinking_level,
         )
 
         return (
@@ -376,17 +485,16 @@ class GeminiService:
         schema: type[T],
         model: str | None = None,
         temperature: float = 0.1,
+        thinking_level: types.ThinkingLevel | None = None,
     ) -> T:
         """Run a text prompt on a reasoning model and return a validated ``schema`` instance."""
-        response = self.get_client().models.generate_content(
+        response = self._generate_with_thinking(
             model=model or self.reasoning_model,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system,
-                response_mime_type="application/json",
-                response_schema=schema,
-                temperature=temperature,
-            ),
+            system_instruction=system,
+            response_schema=schema,
+            temperature=temperature,
+            thinking_level=thinking_level or self.fast_thinking_level,
         )
         if isinstance(response.parsed, schema):
             return response.parsed
@@ -397,6 +505,7 @@ class GeminiService:
         *,
         title: str,
         transcript: list[TranscriptSegment],
+        live_transcript: list[TranscriptSegment] | None = None,
         agenda: list[AgendaItem],
         keywords: list[str],
         output_language: InsightLanguage = "Bilingual",
@@ -419,13 +528,19 @@ class GeminiService:
             "Produce the meeting report JSON."
         )
         parsed = self.generate_structured(
-            system=FINALIZE_SYSTEM_PROMPT, prompt=prompt, schema=_ReportLLM, temperature=0.2
+            system=FINALIZE_SYSTEM_PROMPT,
+            prompt=prompt,
+            schema=_ReportLLM,
+            model=self.final_report_model,
+            temperature=0.2,
+            thinking_level=self.facilitator_thinking_level,
         )
         final_title = parsed.title.strip() or title
         return FinalMeetingReport(
             title=final_title,
             facilitator=parsed.facilitator,
             clean_transcript=transcript,
+            live_transcript=list(live_transcript or []),
             follow_up_email=parsed.follow_up_email,
             markdown_export=build_markdown_report(
                 title=final_title,

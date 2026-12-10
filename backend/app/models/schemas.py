@@ -94,6 +94,7 @@ class FinalMeetingReport(BaseModel):
     title: str
     facilitator: FacilitatorPulse
     clean_transcript: list[TranscriptSegment] = Field(default_factory=list)
+    live_transcript: list[TranscriptSegment] = Field(default_factory=list)
     follow_up_email: str
     markdown_export: str
     warnings: list[str] = Field(default_factory=list)

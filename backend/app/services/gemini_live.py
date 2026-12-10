@@ -94,10 +94,12 @@ class GeminiLiveEngine:
         *,
         model: str = "gemini-3.5-transcribe-live",
         language_codes: Sequence[str] = (),
+        smart_transcription: bool = False,
     ) -> None:
         self._client_factory = client_factory
         self._model = model
         self._language_codes = list(language_codes)
+        self._smart_transcription = smart_transcription
 
     def build_config(self, vocabulary: Sequence[str]) -> types.LiveConnectConfig:
         terms = list(dict.fromkeys(t.strip() for t in vocabulary if t.strip()))
@@ -109,6 +111,11 @@ class GeminiLiveEngine:
             input_audio_transcription=types.AudioTranscriptionConfig(
                 language_codes=self._language_codes,
                 custom_vocabulary=terms[:MAX_VOCABULARY_TERMS] or None,
+                mode=(
+                    types.AudioTranscriptionConfigMode.SMART
+                    if self._smart_transcription
+                    else None
+                ),
             ),
         )
 

@@ -66,9 +66,14 @@ class CaptionSession:
         return bool(self._streams)
 
     def vocabulary(self) -> list[str]:
-        """Names and keywords that help the model spell what it hears."""
-        meeting = self._meeting
-        terms = [*meeting.keywords, *meeting.participants, meeting.local_speaker_name]
+        """User-supplied custom vocabulary keywords for live ASR.
+
+        Participant names are intentionally excluded here: passing participant names into
+        live ``custom_vocabulary`` causes ``gemini-3.5-transcribe-live`` to hallucinate those
+        names during silence or unclear speech. Names are still passed to post-meeting
+        consolidation where the reasoning model repairs spellings in context.
+        """
+        terms = self._meeting.keywords
         return [t.strip()[:60] for t in dict.fromkeys(terms) if t.strip()]
 
     async def start(self, *, local_offset_sec: float, remote_offset_sec: float) -> None:
