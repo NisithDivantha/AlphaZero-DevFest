@@ -1,10 +1,11 @@
 """Post-meeting transcript pipeline.
 
-audio tracks -> chunks -> diarized transcription -> DOM fusion -> merge -> consolidation
+audio tracks -> chunks -> diarized transcription -> DOM fusion -> live/audio reconciliation
+-> consolidation
 
 Failures degrade gracefully: a chunk that cannot be transcribed is reported in
-``warnings`` instead of silently disappearing, and if no audio produces any text we fall
-back to the live draft transcript.
+``warnings`` instead of silently disappearing. Live captions supplement the recorded-audio
+transcript, and form the transcript when recorded audio produces no text.
 """
 
 from __future__ import annotations
@@ -137,6 +138,15 @@ class TranscriptPipeline:
                     f"{unattributed} segment(s) could not be matched to a named participant "
                     "and are labelled 'Speaker N'."
                 )
+            if draft_transcript:
+                reconciliation = self._consolidator.reconcile_sources(
+                    merged,
+                    draft_transcript,
+                    title=title,
+                    vocabulary=vocabulary,
+                )
+                merged = reconciliation.segments
+                result.warnings.extend(reconciliation.warnings)
 
         report("consolidating", 0, 0)
         consolidated = self._consolidator.consolidate(

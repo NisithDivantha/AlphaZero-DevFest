@@ -11,7 +11,12 @@ from pydantic import BaseModel
 
 from app.models.schemas import SpeakerInterval, TranscriptSegment
 from app.services.audio import AudioChunk
-from app.services.consolidation import TranscriptConsolidator, _EditBatch, _SegmentEdit
+from app.services.consolidation import (
+    TranscriptConsolidator,
+    _EditBatch,
+    _ReconciliationBatch,
+    _SegmentEdit,
+)
 from app.services.finalization import TrackRecording, TranscriptPipeline
 from app.services.fusion import DiarizedSegment
 from app.services.transcribe_service import TranscriptionError, parse_transcription_response
@@ -140,6 +145,114 @@ def test_falls_back_to_live_draft_when_final_transcription_yields_nothing(
     )
     assert [s.text for s in result.segments] == ["draft"]
     assert any("live draft" in w for w in result.warnings)
+
+
+def test_reconciles_recorded_audio_and_live_draft_with_llm(tmp_path: Path) -> None:
+    class ReconcileGenerator:
+        prompts: list[str] = []
+
+        def __call__[T: BaseModel](self, *, system: str, prompt: str, schema: type[T]) -> T:
+            self.prompts.append(prompt)
+            if schema is _ReconciliationBatch:
+                return schema.model_validate(
+                    {
+                        "groups": [
+                            {
+                                "source_ids": ["audio:seg-00001", "live:live-remote-1"],
+                                "text": "Let's review the agenda.",
+                            },
+                            {
+                                "source_ids": ["live:live-remote-2"],
+                                "text": "we should send the notes tomorrow",
+                            },
+                        ]
+                    }
+                )
+            if schema is _EditBatch:
+                return schema.model_validate(
+                    {
+                        "edits": [
+                            {
+                                "id": "live-remote-2",
+                                "text": "We should send the notes tomorrow.",
+                            }
+                        ]
+                    }
+                )
+            return schema()
+
+    generator = ReconcileGenerator()
+    transcriber = FakeTranscriber(
+        {"r0.flac": [seg("spk_1", 1.0, 3.0, "review agenda")]}
+    )
+    live_draft = [
+        TranscriptSegment(
+            id="live-remote-1",
+            timestamp_sec=1.5,
+            end_sec=3.0,
+            speaker="Unknown",
+            track="remote",
+            text="let's review the agenda",
+        ),
+        TranscriptSegment(
+            id="live-remote-2",
+            timestamp_sec=8.0,
+            end_sec=10.0,
+            speaker="Amal",
+            track="remote",
+            text="we should send the notes tomorrow",
+        ),
+    ]
+    layout = {"remote_upload": [("r0.flac", 0.0, 10.0)]}
+
+    result = make_pipeline(transcriber, layout, generator).run(
+        remote=TrackRecording(tmp_path / "remote_upload"),
+        local=None,
+        local_speaker_name="Dilan",
+        intervals=[],
+        vocabulary=[],
+        title="t",
+        workdir=tmp_path,
+        draft_transcript=live_draft,
+    )
+
+    assert len(result.segments) == 2
+    assert result.segments[0].id == "seg-00001"
+    assert result.segments[0].text == "Let's review the agenda."
+    assert result.segments[0].speaker == "Speaker 1"
+    assert result.segments[1].id == "live-remote-2"
+    assert result.segments[1].text == "We should send the notes tomorrow."
+    assert "audio:seg-00001" in generator.prompts[0]
+    assert "live:live-remote-1" in generator.prompts[0]
+
+
+def test_invalid_reconciliation_retains_both_source_segments(tmp_path: Path) -> None:
+    transcriber = FakeTranscriber(
+        {"r0.flac": [seg("spk_1", 1.0, 3.0, "recorded words")]}
+    )
+    draft = [
+        TranscriptSegment(
+            id="live-remote-1",
+            timestamp_sec=1.5,
+            speaker="Unknown",
+            track="remote",
+            text="live words",
+        )
+    ]
+    layout = {"remote_upload": [("r0.flac", 0.0, 10.0)]}
+    result = make_pipeline(transcriber, layout).run(
+        remote=TrackRecording(tmp_path / "remote_upload"),
+        local=None,
+        local_speaker_name="Dilan",
+        intervals=[],
+        vocabulary=[],
+        title="t",
+        workdir=tmp_path,
+        draft_transcript=draft,
+    )
+
+    assert {segment.text for segment in result.segments} == {"recorded words", "live words"}
+    assert any("both source segments were retained" in warning for warning in result.warnings)
 
 
 def test_consolidation_runs_on_fused_transcript_and_speakers_survive(tmp_path: Path) -> None:

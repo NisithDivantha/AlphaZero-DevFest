@@ -1,9 +1,9 @@
-"""Post-meeting transcript consolidation with a Gemini reasoning model.
+"""Post-meeting transcript reconciliation and consolidation with a Gemini reasoning model.
 
-The model fixes recognition errors, grammar, punctuation and name spellings in the fused
-transcript. It never sees or changes speakers, timestamps or segment boundaries: it can
-only return replacement text for existing segment ids. Every proposed edit is validated
-and discarded if it looks like a translation, a factual change, or a rewrite.
+The model reconciles recorded-audio and live-caption segments, then fixes recognition errors,
+grammar, punctuation and name spellings. Speaker and timing metadata remain attached to
+source segments. Text edits are validated and discarded if they look like a translation,
+factual change or rewrite.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _DIGITS_RE = re.compile(r"\d+")
 _SINHALA_RE = re.compile(r"[\u0D80-\u0DFF]")
+_RECONCILIATION_MATCH_WINDOW_SEC = 30.0
 
 CONSOLIDATION_SYSTEM_PROMPT = """\
 You are a meticulous editor of bilingual Sri Lankan meeting transcripts (English, Sinhala, \
@@ -54,6 +56,26 @@ clearly shows the correct spelling.
 read-only; never return them.
 """
 
+RECONCILIATION_SYSTEM_PROMPT = """\
+You reconcile two independent transcripts of the same bilingual Sri Lankan meeting: one \
+transcribed from the saved audio and one produced as live captions.
+
+Return groups covering every supplied segment exactly once. A group may contain one segment, \
+or one saved-audio segment and one live-caption segment that represent the same spoken \
+utterance. Do not group different utterances just because they discuss the same topic. \
+Segments can only be matched when they have the same audio track and their timestamps are \
+within 30 seconds.
+
+For a one-segment group, copy its text exactly. For a matched pair, produce one faithful \
+utterance using all complementary spoken content from both sources, removing only duplicated \
+words and preferring the clearer recognition when they conflict. Never invent or remove \
+substantive content. Never translate: Sinhala stays in Sinhala Unicode, and English words \
+stay in Latin script, including within code-switched Sinhala sentences.
+
+Return only the requested structured data. IDs identify source segments and must not be \
+changed.\
+"""
+
 
 class _SegmentEdit(BaseModel):
     id: str
@@ -62,6 +84,15 @@ class _SegmentEdit(BaseModel):
 
 class _EditBatch(BaseModel):
     edits: list[_SegmentEdit] = Field(default_factory=list)
+
+
+class _ReconciledGroup(BaseModel):
+    source_ids: list[str]
+    text: str
+
+
+class _ReconciliationBatch(BaseModel):
+    groups: list[_ReconciledGroup] = Field(default_factory=list)
 
 
 class StructuredGenerator(Protocol):
@@ -78,6 +109,14 @@ class ConsolidationResult:
     warnings: list[str] = field(default_factory=list)
     edited: int = 0
     rejected: int = 0
+
+
+@dataclass(slots=True)
+class TranscriptReconciliationResult:
+    """Reconciled saved-audio and live-caption segments."""
+
+    segments: list[TranscriptSegment]
+    warnings: list[str] = field(default_factory=list)
 
 
 def _sinhala_count(text: str) -> int:
@@ -136,6 +175,178 @@ class TranscriptConsolidator:
         self._attempts = attempts
         self._retry_base_delay_sec = retry_base_delay_sec
         self._sleep = sleep
+
+    def reconcile_sources(
+        self,
+        recorded_segments: Sequence[TranscriptSegment],
+        live_segments: Sequence[TranscriptSegment],
+        *,
+        title: str = "",
+        vocabulary: Sequence[str] = (),
+    ) -> TranscriptReconciliationResult:
+        """Use the LLM to deduplicate and reconcile both transcript sources."""
+        candidates: list[tuple[str, TranscriptSegment]] = [
+            *((f"audio:{seg.id}", seg) for seg in recorded_segments),
+            *((f"live:{seg.id}", seg) for seg in live_segments),
+        ]
+        candidates.sort(
+            key=lambda item: (
+                item[1].timestamp_sec,
+                item[1].track,
+                item[0],
+            )
+        )
+        result = TranscriptReconciliationResult(segments=[])
+        if not recorded_segments or not live_segments:
+            result.segments = [seg for _, seg in candidates]
+            return result
+
+        vocab_text = ", ".join(dict.fromkeys(v.strip() for v in vocabulary if v.strip()))
+        for window in self._reconciliation_windows(candidates):
+            try:
+                batch = self._reconcile_window(window, title, vocab_text)
+                result.segments.extend(self._apply_reconciliation(batch, window))
+            except Exception as exc:
+                logger.exception("Transcript reconciliation window failed")
+                result.warnings.append(
+                    "Could not reconcile a transcript window "
+                    f"({type(exc).__name__}); both source segments were retained."
+                )
+                result.segments.extend(seg for _, seg in window)
+
+        result.segments.sort(
+            key=lambda seg: (seg.timestamp_sec, seg.track, seg.id)
+        )
+        return result
+
+    def _reconciliation_windows(
+        self, candidates: Sequence[tuple[str, TranscriptSegment]]
+    ) -> list[list[tuple[str, TranscriptSegment]]]:
+        """Keep nearby cross-source utterances together at consolidation window edges."""
+        windows: list[list[tuple[str, TranscriptSegment]]] = []
+        start = 0
+        while start < len(candidates):
+            end = min(start + self._window_size, len(candidates))
+            if end < len(candidates):
+                edge_sec = candidates[end - 1][1].timestamp_sec
+                while (
+                    end < len(candidates)
+                    and candidates[end][1].timestamp_sec
+                    <= edge_sec + _RECONCILIATION_MATCH_WINDOW_SEC
+                ):
+                    end += 1
+            windows.append(list(candidates[start:end]))
+            start = end
+        return windows
+
+    def _reconcile_window(
+        self,
+        window: Sequence[tuple[str, TranscriptSegment]],
+        title: str,
+        vocabulary: str,
+    ) -> _ReconciliationBatch:
+        source_text = "\n".join(
+            f"[{source_id} | {format_timestamp(seg.timestamp_sec)} | {seg.track} | "
+            f"{seg.speaker}]: {seg.text}"
+            for source_id, seg in window
+        )
+        prompt = (
+            f"Meeting title: {title or '(untitled)'}\n"
+            f"Vocabulary (correct spellings): {vocabulary or '(none)'}\n\n"
+            f"Segments from both sources:\n{source_text}\n\n"
+            "Return JSON with `groups`. Each group has `source_ids` and `text`. "
+            "Every supplied source ID must appear exactly once across all groups. "
+            "A group may contain at most two IDs: one `audio:` ID and one `live:` ID. "
+            "Only pair the same spoken utterance on the same track within 30 seconds. "
+            "For a singleton, copy its text exactly."
+        )
+        return call_with_retries(
+            lambda: self._generate(
+                system=RECONCILIATION_SYSTEM_PROMPT,
+                prompt=prompt,
+                schema=_ReconciliationBatch,
+            ),
+            attempts=self._attempts,
+            base_delay_sec=self._retry_base_delay_sec,
+            description="transcript reconciliation",
+            retry_if=is_transient_error,
+            sleep=self._sleep,
+        )
+
+    @staticmethod
+    def _apply_reconciliation(
+        batch: _ReconciliationBatch,
+        window: Sequence[tuple[str, TranscriptSegment]],
+    ) -> list[TranscriptSegment]:
+        sources = dict(window)
+        expected_ids = set(sources)
+        seen_ids: set[str] = set()
+        reconciled: list[TranscriptSegment] = []
+
+        for group in batch.groups:
+            source_ids = group.source_ids
+            if (
+                not source_ids
+                or len(source_ids) > 2
+                or len(set(source_ids)) != len(source_ids)
+                or any(source_id not in expected_ids for source_id in source_ids)
+                or any(source_id in seen_ids for source_id in source_ids)
+            ):
+                raise ValueError("Reconciliation returned invalid or repeated source IDs")
+            seen_ids.update(source_ids)
+            group_sources = [(source_id, sources[source_id]) for source_id in source_ids]
+            text = group.text.strip()
+            if not text:
+                raise ValueError("Reconciliation returned empty text")
+
+            if len(group_sources) == 1:
+                source_id, segment = group_sources[0]
+                if text != segment.text or source_id.split(":", 1)[0] not in {"audio", "live"}:
+                    raise ValueError("Reconciliation changed a singleton segment")
+                reconciled.append(segment)
+                continue
+
+            source_names = {source_id.split(":", 1)[0] for source_id, _ in group_sources}
+            first, second = group_sources[0][1], group_sources[1][1]
+            if (
+                source_names != {"audio", "live"}
+                or first.track != second.track
+                or abs(first.timestamp_sec - second.timestamp_sec)
+                > _RECONCILIATION_MATCH_WINDOW_SEC
+            ):
+                raise ValueError("Reconciliation paired incompatible source segments")
+            if not TranscriptConsolidator._valid_merged_text(
+                text, [first.text, second.text]
+            ):
+                raise ValueError("Reconciliation output failed text validation")
+
+            recorded = next(
+                seg for source_id, seg in group_sources if source_id.startswith("audio:")
+            )
+            reconciled.append(recorded.model_copy(update={"text": text}))
+
+        if seen_ids != expected_ids:
+            raise ValueError("Reconciliation omitted source segments")
+        return reconciled
+
+    @staticmethod
+    def _valid_merged_text(text: str, source_texts: Sequence[str]) -> bool:
+        if not text or contains_foreign_script(text):
+            return False
+        max_source_length = max(len(source) for source in source_texts)
+        if len(text) < max_source_length * 0.5:
+            return False
+        if len(text) > sum(len(source) for source in source_texts) * 1.6:
+            return False
+        source_digits = Counter(
+            digit for source in source_texts for digit in _DIGITS_RE.findall(source)
+        )
+        if Counter(_DIGITS_RE.findall(text)) - source_digits:
+            return False
+        source_has_sinhala = any(_sinhala_count(source) for source in source_texts)
+        if source_has_sinhala != bool(_sinhala_count(text)):
+            return False
+        return True
 
     def consolidate(
         self,

@@ -147,3 +147,12 @@ def test_empty_transcript_makes_no_llm_calls() -> None:
     gen = ScriptedGenerator()
     result = consolidator(gen).consolidate([])
     assert result.segments == [] and gen.prompts == []
+
+
+def test_reconciled_text_cannot_invent_numbers_or_translate() -> None:
+    assert not TranscriptConsolidator._valid_merged_text(
+        "deploy at 5 PM, deploy at 5 PM", ["deploy at 5 PM", "deploy at five PM"]
+    )
+    assert not TranscriptConsolidator._valid_merged_text(
+        "හෙට deploy කරන්න", ["deploy tomorrow", "deploy tomorrow"]
+    )
