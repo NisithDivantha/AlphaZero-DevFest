@@ -53,6 +53,7 @@ export interface MeetingSessionState {
   captionState: CaptionConnectionState;
 
   segments: TranscriptSegment[];
+  finalizedCaptionRevision: number;
   pulse: FacilitatorPulse | null;
   agendaItems: AgendaItem[];
   finalReport: FinalMeetingReport | null;
@@ -85,6 +86,7 @@ const INITIAL_SESSION_STATE: MeetingSessionState = {
   captionState: 'idle',
 
   segments: [],
+  finalizedCaptionRevision: 0,
   pulse: null,
   agendaItems: [],
   finalReport: null,
@@ -190,6 +192,8 @@ function sessionReducer(
       // final) replaces the earlier one in place.
       return {
         ...state,
+        finalizedCaptionRevision:
+          state.finalizedCaptionRevision + (action.caption.final ? 1 : 0),
         segments: mergeTranscriptSegments(state.segments, [
           captionToSegment(action.caption, state.localSpeakerName),
         ]),
@@ -270,6 +274,7 @@ function sessionReducer(
         sessionId: action.sessionId,
         agendaItems: action.agenda,
         segments: [],
+        finalizedCaptionRevision: 0,
         detectedSpeakers: [],
         captionState: 'idle',
         pulse: null,

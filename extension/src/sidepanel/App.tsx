@@ -74,7 +74,7 @@ export default function App(): ReactElement {
     useFacilitatorPulse({
       sessionId: session.sessionId,
       recordingState: session.recordingState,
-      segmentsCount: session.segments.length,
+      transcriptRevision: session.finalizedCaptionRevision,
       insightLanguage,
       onPulseReceived: applyPulse,
       showSnackbar,
