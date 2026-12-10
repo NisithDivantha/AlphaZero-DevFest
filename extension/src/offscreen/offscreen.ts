@@ -110,10 +110,15 @@ class FullTrackRecorder {
 
 class DualStreamAudioController {
   private audioContext: AudioContext | null = null;
+  private tabSource: MediaStreamAudioSourceNode | null = null;
   private localAudioContext: AudioContext | null = null;
+  private localSource: MediaStreamAudioSourceNode | null = null;
   private localHighPassFilter: BiquadFilterNode | null = null;
+  private localLowPassFilter: BiquadFilterNode | null = null;
   private rnnoiseNode: AudioWorkletNode | null = null;
   private localGainNode: GainNode | null = null;
+  private localDest: MediaStreamAudioDestinationNode | null = null;
+  private localSink: GainNode | null = null;
   private remoteRecorder: FullTrackRecorder | null = null;
   private localRecorder: FullTrackRecorder | null = null;
   private captionSocket: CaptionSocket | null = null;
@@ -251,6 +256,7 @@ class DualStreamAudioController {
       tabSource.connect(audioContext.destination);
       await tryResumeAudioContext(audioContext, 800);
       this.audioContext = audioContext;
+      this.tabSource = tabSource;
     } else {
       const desktopConstraints = {
         audio: {
@@ -341,6 +347,9 @@ class DualStreamAudioController {
         const localGainNode = localAudioContext.createGain();
         localGainNode.gain.setValueAtTime(mutedNow ? 0 : 1, localAudioContext.currentTime);
         const localDest = localAudioContext.createMediaStreamDestination();
+        // Keep the 48 kHz graph continuously pulled by Chrome without looping mic audio back to speakers.
+        const localSink = localAudioContext.createGain();
+        localSink.gain.setValueAtTime(0, localAudioContext.currentTime);
 
         localSource.connect(highPassFilter);
 
@@ -363,6 +372,7 @@ class DualStreamAudioController {
           highPassFilter.connect(rnnoiseNode);
           rnnoiseNode.connect(localGainNode);
           this.rnnoiseNode = rnnoiseNode;
+          this.localLowPassFilter = null;
         } catch {
           // Graceful fallback: pure Web Audio DSP (high-pass + low-pass)
           const lowPass = localAudioContext.createBiquadFilter();
@@ -371,12 +381,19 @@ class DualStreamAudioController {
           highPassFilter.connect(lowPass);
           lowPass.connect(localGainNode);
           this.rnnoiseNode = null;
+          this.localLowPassFilter = lowPass;
         }
 
         localGainNode.connect(localDest);
+        localGainNode.connect(localSink);
+        localSink.connect(localAudioContext.destination);
+        // Retain strong references to every node so V8 GC cannot collect localSource/localDest mid-call.
         this.localAudioContext = localAudioContext;
+        this.localSource = localSource;
         this.localHighPassFilter = highPassFilter;
         this.localGainNode = localGainNode;
+        this.localDest = localDest;
+        this.localSink = localSink;
         recorderStream = localDest.stream;
       } else {
         // Offscreen AudioContext remained suspended; fall back directly to localStream
@@ -387,8 +404,12 @@ class DualStreamAudioController {
           // Ignore close error
         }
         this.localAudioContext = null;
+        this.localSource = null;
         this.localHighPassFilter = null;
+        this.localLowPassFilter = null;
         this.localGainNode = null;
+        this.localDest = null;
+        this.localSink = null;
         this.rnnoiseNode = null;
       }
 
@@ -442,43 +463,7 @@ class DualStreamAudioController {
       this.localRecorder ? this.localRecorder.stopAndGetFullRecording() : Promise.resolve(null),
     ]);
 
-    if (this.rnnoiseNode) {
-      try {
-        this.rnnoiseNode.port.postMessage({ type: 'destroy' });
-        this.rnnoiseNode.disconnect();
-      } catch {
-        // Ignore worklet teardown errors
-      }
-      this.rnnoiseNode = null;
-    }
-    this.localHighPassFilter = null;
-    if (this.localStream) {
-      for (const track of this.localStream.getTracks()) {
-        track.stop();
-      }
-    }
-    this.remoteRecorder = null;
-    this.localRecorder = null;
-    this.localStream = null;
-    this.localGainNode = null;
-
-    if (this.localAudioContext) {
-      try {
-        await this.localAudioContext.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.localAudioContext = null;
-    }
-
-    if (this.audioContext) {
-      try {
-        await this.audioContext.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.audioContext = null;
-    }
+    await this.releaseAudioGraphs();
 
     sendToBackground({
       type: 'FINALIZATION_PROGRESS',
@@ -534,13 +519,7 @@ class DualStreamAudioController {
     }
   }
 
-  private async teardownStreamsOnly(): Promise<void> {
-    this.isCapturing = false;
-    await this.stopCaptions(500);
-    await Promise.all([
-      this.remoteRecorder?.stopAndGetFullRecording(),
-      this.localRecorder?.stopAndGetFullRecording(),
-    ]);
+  private async releaseAudioGraphs(): Promise<void> {
     if (this.rnnoiseNode) {
       try {
         this.rnnoiseNode.port.postMessage({ type: 'destroy' });
@@ -550,7 +529,30 @@ class DualStreamAudioController {
       }
       this.rnnoiseNode = null;
     }
+
+    for (const node of [
+      this.tabSource,
+      this.localSource,
+      this.localHighPassFilter,
+      this.localLowPassFilter,
+      this.localGainNode,
+      this.localDest,
+      this.localSink,
+    ]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    this.tabSource = null;
+    this.localSource = null;
     this.localHighPassFilter = null;
+    this.localLowPassFilter = null;
+    this.localGainNode = null;
+    this.localDest = null;
+    this.localSink = null;
+
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
         track.stop();
@@ -559,12 +561,12 @@ class DualStreamAudioController {
     this.remoteRecorder = null;
     this.localRecorder = null;
     this.localStream = null;
-    this.localGainNode = null;
+
     if (this.localAudioContext) {
       try {
         await this.localAudioContext.close();
       } catch {
-        // Ignore
+        // Ignore close errors
       }
       this.localAudioContext = null;
     }
@@ -572,10 +574,20 @@ class DualStreamAudioController {
       try {
         await this.audioContext.close();
       } catch {
-        // Ignore
+        // Ignore close errors
       }
       this.audioContext = null;
     }
+  }
+
+  private async teardownStreamsOnly(): Promise<void> {
+    this.isCapturing = false;
+    await this.stopCaptions(500);
+    await Promise.all([
+      this.remoteRecorder?.stopAndGetFullRecording(),
+      this.localRecorder?.stopAndGetFullRecording(),
+    ]);
+    await this.releaseAudioGraphs();
   }
 }
 
