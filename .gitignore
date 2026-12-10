@@ -1,6 +1,7 @@
 # Python / uv backend
 backend/.venv/
 backend/.env
+backend/data/
 backend/__pycache__/
 backend/**/__pycache__/
 backend/.pytest_cache/
