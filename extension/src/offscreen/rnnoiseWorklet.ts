@@ -189,7 +189,8 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
 
       let sumSq = 0;
       for (let i = 0; i < RNNOISE_FRAME_SIZE; i += 1) {
-        const normalized = Math.max(-1, Math.min(1, outHeap[base + i] / PCM_SCALE));
+        const raw = outHeap[base + i] / PCM_SCALE;
+        const normalized = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
         sumSq += normalized * normalized;
         if (this.outCount < RING_CAPACITY) {
           this.outRing[this.outWrite] = normalized;

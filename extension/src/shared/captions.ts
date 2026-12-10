@@ -72,8 +72,9 @@ export function parseServerMessage(raw: unknown): CaptionServerMessage | null {
 export function captionToSegment(
   caption: CaptionMessage,
   localSpeakerName: string,
+  remoteFallback = 'Unknown',
 ): TranscriptSegment {
-  const fallback = caption.channel === 'local' ? localSpeakerName : 'Unknown';
+  const fallback = caption.channel === 'local' ? localSpeakerName : remoteFallback;
   return {
     id: caption.utterance_id,
     timestamp_sec: caption.start_sec,

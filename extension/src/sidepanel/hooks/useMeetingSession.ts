@@ -187,17 +187,29 @@ function sessionReducer(
         isLiveOverlap: false,
       };
 
-    case 'CAPTION_RECEIVED':
+    case 'CAPTION_RECEIVED': {
       // The segment id is the utterance id, so a later update (an updated interim or the
-      // final) replaces the earlier one in place.
+      // final) replaces the earlier one in place. If screen sharing hides the remote tile
+      // highlight in a 1-on-1 call, attribute the unlabelled remote caption to the sole remote participant.
+      const localKey = state.localSpeakerName.trim().toLowerCase();
+      const knownRemotes = state.detectedSpeakers.filter((name) => {
+        const key = name.trim().toLowerCase();
+        return (
+          key !== localKey &&
+          key !== 'you' &&
+          !/^(remote|unknown|speaker\s+\d+)$/i.test(key)
+        );
+      });
+      const remoteFallback = knownRemotes.length === 1 ? knownRemotes[0] : 'Remote';
       return {
         ...state,
         finalizedCaptionRevision:
           state.finalizedCaptionRevision + (action.caption.final ? 1 : 0),
         segments: mergeTranscriptSegments(state.segments, [
-          captionToSegment(action.caption, state.localSpeakerName),
+          captionToSegment(action.caption, state.localSpeakerName, remoteFallback),
         ]),
       };
+    }
 
     case 'CAPTION_STATE':
       return { ...state, captionState: action.state };
@@ -401,8 +413,20 @@ export function useMeetingSession({
 
   // Listen for relayed messages from service worker
   useEffect(() => {
-    const listener = (message: BackgroundToSidePanelMessage) => {
+    const listener = (
+      message: BackgroundToSidePanelMessage,
+      sender: chrome.runtime.MessageSender,
+    ) => {
       if (!message || typeof message !== 'object' || !('type' in message)) return;
+      // Ignore direct extension/tab broadcasts from offscreen, permissions, or Meet content scripts;
+      // the service worker processes and relays each event once to the Side Panel.
+      if (
+        sender.tab ||
+        sender.url?.includes('/offscreen/') ||
+        sender.url?.includes('/permissions/')
+      ) {
+        return;
+      }
 
       switch (message.type) {
         case 'RECORDING_STATE_CHANGED':

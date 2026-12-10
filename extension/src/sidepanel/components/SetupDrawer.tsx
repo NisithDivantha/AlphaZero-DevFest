@@ -1,5 +1,12 @@
-import { useState, type FormEvent, type ReactElement } from 'react';
-import { AddIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, TuneIcon } from './Icons';
+import { useState, type FormEvent, type ReactElement } from "react";
+import {
+  AddIcon,
+  CheckCircleIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CloseIcon,
+  TuneIcon,
+} from "./Icons";
 
 interface SetupDrawerProps {
   title: string;
@@ -12,7 +19,7 @@ interface SetupDrawerProps {
   noiseReductionEnabled: boolean;
   onToggleNoiseReduction: (enabled: boolean) => void;
   disabled?: boolean;
-  variant?: 'embedded' | 'compact';
+  variant?: "embedded" | "compact";
   stepNumber?: number;
 }
 
@@ -27,39 +34,39 @@ export function SetupDrawer({
   noiseReductionEnabled,
   onToggleNoiseReduction,
   disabled = false,
-  variant = 'compact',
+  variant = "compact",
   stepNumber = 2,
 }: SetupDrawerProps): ReactElement {
   const [isOpen, setIsOpen] = useState(false);
-  const [draftTopic, setDraftTopic] = useState('');
+  const [draftTopic, setDraftTopic] = useState("");
 
   const keywordCount = keywordsInput
-    .split(',')
+    .split(",")
     .map((k) => k.trim())
     .filter(Boolean).length;
 
   const isConfigured =
     agendaTopics.length > 0 ||
     keywordCount > 0 ||
-    (title.trim().length > 0 && title.trim() !== 'Google Meet Session');
+    (title.trim().length > 0 && title.trim() !== "Google Meet Session");
 
   const summaryParts: string[] = [];
   if (agendaTopics.length > 0) summaryParts.push(`${agendaTopics.length} agenda`);
   if (keywordCount > 0) summaryParts.push(`${keywordCount} keywords`);
-  const summaryText = summaryParts.join(' · ');
+  const summaryText = summaryParts.join(" · ");
 
   const handleAddTopic = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draftTopic.trim();
     if (!trimmed) return;
     onAddAgendaTopic(trimmed);
-    setDraftTopic('');
+    setDraftTopic("");
   };
 
   return (
     <section
-      className={`setup-card${variant === 'embedded' ? ' setup-card--embedded' : ''}${
-        isOpen ? ' setup-card--open' : ''
+      className={`setup-card${variant === "embedded" ? " setup-card--embedded" : ""}${
+        isOpen ? " setup-card--open" : ""
       }`}
       aria-label="Meeting setup"
     >
@@ -70,9 +77,9 @@ export function SetupDrawer({
         aria-expanded={isOpen}
       >
         <span className="setup-header-left">
-          {variant === 'embedded' ? (
+          {variant === "embedded" ? (
             <span
-              className={`step-badge${isConfigured ? ' step-badge--done' : ''}`}
+              className={`step-badge${isConfigured ? " step-badge--done" : ""}`}
               aria-hidden="true"
             >
               {isConfigured ? <CheckCircleIcon size={14} /> : stepNumber}
@@ -171,16 +178,13 @@ export function SetupDrawer({
           <div className="setting-toggle-row">
             <div className="setting-toggle-copy">
               <span className="setting-toggle-title">Mic noise reduction</span>
-              <span className="setting-toggle-desc">
-                RNNoise neural filter for your local mic
-              </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={noiseReductionEnabled}
               aria-label="Toggle microphone noise reduction"
-              className={`m3-switch${noiseReductionEnabled ? ' m3-switch--on' : ''}`}
+              className={`m3-switch${noiseReductionEnabled ? " m3-switch--on" : ""}`}
               disabled={disabled}
               onClick={() => onToggleNoiseReduction(!noiseReductionEnabled)}
             >
