@@ -21,7 +21,6 @@ from app.models.schemas import (
 )
 from app.services.database import Database
 
-_COUNT_SEGMENTS_SQL = "SELECT COUNT(*) AS n FROM transcript_segments WHERE session_id = ?"
 _COUNT_INTERVALS_SQL = "SELECT COUNT(*) AS n FROM speaker_intervals WHERE session_id = ?"
 
 
@@ -36,10 +35,7 @@ class MeetingSession:
     agenda: list[AgendaItem] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     participants: list[str] = field(default_factory=list)
-    clips_received: int = 0
-    total_tokens_used: int = 0
     latest_pulse: FacilitatorPulse | None = None
-    total_segments: int = 0
     total_intervals: int = 0
 
 
@@ -171,31 +167,6 @@ class SessionStore:
                     (pulse.model_dump_json(), session_id),
                 )
 
-    def record_clip(self, session_id: str) -> int:
-        """Count a received live-caption audio clip and return the new total."""
-        with self._db.transaction() as conn:
-            conn.execute(
-                "UPDATE sessions SET clips_received = clips_received + 1 WHERE session_id = ?",
-                (session_id,),
-            )
-            row = conn.execute(
-                "SELECT clips_received FROM sessions WHERE session_id = ?", (session_id,)
-            ).fetchone()
-        return int(row["clips_received"]) if row else 0
-
-    def add_tokens(self, session_id: str, tokens: int) -> int:
-        """Add to the session's token counter and return the new total."""
-        with self._db.transaction() as conn:
-            conn.execute(
-                "UPDATE sessions SET total_tokens_used = total_tokens_used + ?"
-                " WHERE session_id = ?",
-                (tokens, session_id),
-            )
-            row = conn.execute(
-                "SELECT total_tokens_used FROM sessions WHERE session_id = ?", (session_id,)
-            ).fetchone()
-        return int(row["total_tokens_used"]) if row else 0
-
     # ------------------------------------------------------------ speaker intervals
 
     def add_speaker_intervals(
@@ -270,20 +241,6 @@ class SessionStore:
             ).fetchall()
         return [TranscriptSegment.model_validate_json(r["payload_json"]) for r in rows]
 
-    def get_recent_context(self, session_id: str, limit: int = 2) -> list[TranscriptSegment]:
-        """The latest transcript segments (oldest first) for continuity context."""
-        with self._db.connect() as conn:
-            rows = conn.execute(
-                "SELECT payload_json FROM transcript_segments WHERE session_id = ?"
-                " ORDER BY timestamp_sec DESC, track DESC, segment_id DESC LIMIT ?",
-                (session_id, limit),
-            ).fetchall()
-        return [TranscriptSegment.model_validate_json(r["payload_json"]) for r in reversed(rows)]
-
-    def count_segments(self, session_id: str) -> int:
-        with self._db.connect() as conn:
-            return int(conn.execute(_COUNT_SEGMENTS_SQL, (session_id,)).fetchone()["n"])
-
     def add_transcript_segments(
         self, session_id: str, segments: list[TranscriptSegment]
     ) -> list[TranscriptSegment]:
@@ -335,9 +292,6 @@ class SessionStore:
             agenda=_load_agenda(row["agenda_json"]),
             keywords=json.loads(row["keywords_json"]),
             participants=json.loads(row["participants_json"]),
-            clips_received=row["clips_received"],
-            total_tokens_used=row["total_tokens_used"],
             latest_pulse=FacilitatorPulse.model_validate_json(pulse_raw) if pulse_raw else None,
-            total_segments=int(conn.execute(_COUNT_SEGMENTS_SQL, (session_id,)).fetchone()["n"]),
             total_intervals=int(conn.execute(_COUNT_INTERVALS_SQL, (session_id,)).fetchone()["n"]),
         )

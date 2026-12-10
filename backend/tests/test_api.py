@@ -27,12 +27,11 @@ from app.models.schemas import (
     FinalMeetingReport,
     InsightLanguage,
     SpeakerInterval,
-    TrackType,
     TranscriptSegment,
 )
 from app.services.database import Database
 from app.services.finalization import PipelineResult, TrackRecording
-from app.services.gemini_service import build_markdown_report, sanitize_sinhala_english_text
+from app.services.gemini_service import build_markdown_report
 from app.services.job_runner import FinalizeJobRunner
 from app.services.jobs import JobStore
 from app.services.session_store import SessionStore
@@ -43,44 +42,6 @@ class FakeGeminiService:
 
     def __init__(self) -> None:
         self.last_intervals: list[SpeakerInterval] = []
-
-    def transcribe_audio_chunk(
-        self,
-        *,
-        audio_bytes: bytes,
-        mime_type: str,
-        track: TrackType,
-        chunk_start_sec: float,
-        recent_context: list[TranscriptSegment],
-        keywords: list[str],
-        speaker_intervals: list[SpeakerInterval],
-        local_speaker_name: str = "You",
-        participants: list[str] | None = None,
-    ) -> list[TranscriptSegment]:
-        self.last_intervals = list(speaker_intervals)
-        if track == "remote":
-            return [
-                TranscriptSegment(
-                    id=f"rem-{int(chunk_start_sec)}",
-                    timestamp_sec=chunk_start_sec + 1.5,
-                    speaker="Kavindi",
-                    track="remote",
-                    text="අපි DevFest backend deployment එක Friday 5 PM වලට push කරමු.",
-                    is_overlap=True,
-                    overlap_speakers=["Kavindi", "Kasun"],
-                ),
-            ]
-        return [
-            TranscriptSegment(
-                id=f"loc-{int(chunk_start_sec)}",
-                timestamp_sec=chunk_start_sec + 0.5,
-                speaker=local_speaker_name,
-                track="local",
-                text="හරි, මම Cloud Run staging pipeline එක අදම test කරලා update එකක් දෙන්නම්.",
-                is_overlap=False,
-                overlap_speakers=[],
-            ),
-        ]
 
     def generate_facilitator_pulse(
         self,
@@ -317,10 +278,10 @@ def test_session_creation_and_speaker_event_ingestion(
     assert intervals[1].is_overlap is True
 
 
-def test_dual_stream_chunk_merging_pulse_and_singlish_qa(
+def test_pulse_and_singlish_qa_use_the_persisted_live_transcript(
     client_and_fakes: tuple[TestClient, SessionStore, FakeGeminiService],
 ) -> None:
-    client, store, fake_gemini = client_and_fakes
+    client, store, _ = client_and_fakes
 
     session_id = client.post(
         "/api/sessions",
@@ -332,49 +293,25 @@ def test_dual_stream_chunk_merging_pulse_and_singlish_qa(
         },
     ).json()["session_id"]
 
-    # Ingest DOM overlap interval matching chunk window [10s..25s]
-    client.post(
-        f"/api/sessions/{session_id}/speaker-events",
-        json={
-            "intervals": [
-                {
-                    "start_sec": 10.5,
-                    "end_sec": 14.0,
-                    "speakers": ["Kavindi", "Kasun"],
-                    "is_overlap": True,
-                }
-            ]
-        },
+    # Live captions persist final segments from both tracks as the draft transcript.
+    store.add_transcript_segments(
+        session_id,
+        [
+            TranscriptSegment(
+                id="live-a-remote-1", timestamp_sec=11.5, speaker="Kavindi + Kasun", track="remote",
+                text="අපි DevFest demo එක Friday deploy කරමු.", is_overlap=True,
+                overlap_speakers=["Kavindi", "Kasun"],
+            ),
+            TranscriptSegment(
+                id="live-a-local-1", timestamp_sec=10.5, speaker="Nisith", track="local",
+                text="Cloud Run එකේ deploy කරන්න ඕනේ.",
+            ),
+        ],
     )
-
-    # Upload remote chunk at t=10s first, then local chunk at t=10s (ts=10.5 < 11.5)
-    remote_resp = client.post(
-        f"/api/sessions/{session_id}/transcribe-chunk",
-        files={"audio": ("remote-10.webm", b"fake-webm-remote-bytes", "audio/webm")},
-        data={"track": "remote", "chunk_start_sec": "10.0"},
-    )
-    assert remote_resp.status_code == 200
-    assert len(fake_gemini.last_intervals) == 1
-    assert remote_resp.json()["segments"][0]["is_overlap"] is True
-    assert "අපි DevFest" in remote_resp.json()["segments"][0]["text"]
-
-    local_resp = client.post(
-        f"/api/sessions/{session_id}/transcribe-chunk",
-        files={"audio": ("local-10.webm", b"fake-webm-local-bytes", "audio/webm")},
-        data={"track": "local", "chunk_start_sec": "10.0"},
-    )
-    assert local_resp.status_code == 200
-    assert local_resp.json()["total_segments"] == 2
-
-    # Confirm chronological merge put local (10.5s) before remote (11.5s)
-    session = store.get_session(session_id)
-    assert session is not None
     transcript = store.get_transcript(session_id)
-    assert [seg.timestamp_sec for seg in transcript] == [10.5, 11.5]
-    assert transcript[0].track == "local"
-    assert transcript[1].track == "remote"
+    assert [seg.timestamp_sec for seg in transcript] == [10.5, 11.5]  # chronological
+    assert transcript[0].track == "local" and transcript[1].track == "remote"
 
-    # Generate structured FacilitatorPulse
     pulse_resp = client.post(
         f"/api/sessions/{session_id}/pulse",
         json={"output_language": "Bilingual"},
@@ -387,7 +324,6 @@ def test_dual_stream_chunk_merging_pulse_and_singlish_qa(
     assert pulse_data["agenda_updates"][0]["covered"] is True
     assert pulse_data["agenda_updates"][1]["covered"] is False
 
-    # Ask a Singlish question grounded in transcript
     ask_resp = client.post(
         f"/api/sessions/{session_id}/ask",
         json={"question": "Action items monawada?", "output_language": "Bilingual"},
@@ -480,19 +416,3 @@ def test_finalize_without_audio_runs_and_unknown_ids_return_404_or_409(env: ApiE
     assert env.client.get("/api/jobs/nope").status_code == 404
     assert env.client.post("/api/jobs/nope/retry").status_code == 404
     assert env.client.post(f"/api/jobs/{job_id}/retry").status_code == 409
-
-
-def test_sanitize_sinhala_english_text_blocks_other_scripts() -> None:
-    bilingual = "අපි ශ්‍රී ලංකාවේ DevFest backend deployment එක Friday 5 PM වලට push කරමු!"
-    assert sanitize_sinhala_english_text(bilingual) == bilingual
-
-    # Pure foreign-script hallucinations (Tamil / Hindi / Chinese) should be dropped
-    assert sanitize_sinhala_english_text("வணக்கம் நண்பர்களே") == ""
-    assert sanitize_sinhala_english_text("नमस्ते दोस्तों") == ""
-    assert sanitize_sinhala_english_text("你好世界") == ""
-
-    # Stray foreign-script tokens mixed into valid bilingual speech should be stripped
-    assert (
-        sanitize_sinhala_english_text("We will deploy Friday வணக்கம் to Cloud Run.")
-        == "We will deploy Friday to Cloud Run."
-    )

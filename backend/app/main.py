@@ -36,8 +36,6 @@ from app.models.schemas import (
     SessionSetupUpdateRequest,
     SpeakerEventsRequest,
     SpeakerEventsResponse,
-    TrackType,
-    TranscribeChunkResponse,
 )
 from app.services.gemini_service import GeminiService
 from app.services.job_runner import FinalizeJobRunner
@@ -155,73 +153,6 @@ async def ingest_speaker_events(
         session_id=session_id,
         accepted=len(payload.intervals),
         total_intervals=session.total_intervals,
-    )
-
-
-@app.post(
-    "/api/sessions/{session_id}/transcribe-chunk",
-    response_model=TranscribeChunkResponse,
-)
-async def transcribe_chunk(
-    session_id: str,
-    audio: Annotated[UploadFile, File(...)],
-    track: Annotated[TrackType, Form(...)],
-    chunk_start_sec: Annotated[float, Form(ge=0.0)],
-    store: Annotated[SessionStore, Depends(get_session_store)],
-    gemini: Annotated[GeminiService, Depends(get_gemini_service)],
-) -> TranscribeChunkResponse:
-    """Transcribe a standalone 15-second local or remote audio chunk and merge chronologically."""
-    session = _require_session(store, session_id)
-    audio_bytes = await audio.read()
-    if not audio_bytes:
-        return TranscribeChunkResponse(
-            session_id=session_id,
-            track=track,
-            chunk_start_sec=chunk_start_sec,
-            segments=[],
-            total_segments=session.total_segments,
-        )
-
-    mime_type = audio.content_type or "audio/webm"
-    clips_received = store.record_clip(session_id)
-
-    recent_context = store.get_recent_context(session_id, limit=2)
-    matching_intervals = store.get_intervals_for_window(
-        session_id,
-        start_sec=chunk_start_sec,
-        end_sec=chunk_start_sec + 15.0,
-    )
-
-    try:
-        new_segments = gemini.transcribe_audio_chunk(
-            audio_bytes=audio_bytes,
-            mime_type=mime_type,
-            track=track,
-            chunk_start_sec=chunk_start_sec,
-            recent_context=recent_context,
-            keywords=session.keywords,
-            speaker_intervals=matching_intervals,
-            local_speaker_name=session.local_speaker_name,
-            participants=session.participants,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini transcription failed: {exc}") from exc
-
-    chunk_tokens = max(0, int(getattr(gemini, "last_usage_tokens", 0) or 0))
-    total_tokens = store.add_tokens(session_id, chunk_tokens)
-
-    merged = store.add_transcript_segments(session_id, new_segments)
-    return TranscribeChunkResponse(
-        session_id=session_id,
-        track=track,
-        chunk_start_sec=chunk_start_sec,
-        segments=merged,
-        total_segments=store.count_segments(session_id),
-        tokens_used=chunk_tokens,
-        total_tokens_used=total_tokens,
-        clips_sent=clips_received,
     )
 
 

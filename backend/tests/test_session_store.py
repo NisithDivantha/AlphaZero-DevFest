@@ -48,7 +48,7 @@ def test_data_survives_reopening_the_database(db_path: Path) -> None:
     assert reopened.title == "Sprint" and reopened.local_speaker_name == "Dilan"
     assert [a.topic for a in reopened.agenda] == ["Plan"]
     assert reopened.keywords == ["Kandy"] and reopened.participants == ["Amal", "Bimal"]
-    assert (reopened.total_intervals, reopened.total_segments) == (1, 1)
+    assert reopened.total_intervals == 1
     transcript = SessionStore(Database(db_path)).get_transcript(session.session_id)
     assert transcript[0].text == "අපි start කරමු"
 
@@ -57,7 +57,6 @@ def test_unknown_session_returns_none_everywhere(store: SessionStore) -> None:
     assert store.get_session("nope") is None
     assert store.update_setup("nope", title="x") is None
     assert store.add_speaker_intervals("nope", [iv(0, 1, "A")]) is None
-    assert store.record_clip("nope") == 0 and store.add_tokens("nope", 5) == 0
 
 
 def test_update_setup_preserves_agenda_coverage(store: SessionStore) -> None:
@@ -97,16 +96,12 @@ def test_transcript_dedupes_ids_skips_blank_and_orders(store: SessionStore) -> N
     assert [s.id for s in accepted] == ["b", "a"]
     assert [s.id for s in again] == ["c"]
     assert [s.id for s in store.get_transcript(sid)] == ["a", "b", "c"]
-    assert [s.id for s in store.get_recent_context(sid, limit=2)] == ["b", "c"]
-    assert store.count_segments(sid) == 3
 
 
-def test_replace_transcript_is_atomic_and_counters_accumulate(store: SessionStore) -> None:
+def test_replace_transcript_is_atomic(store: SessionStore) -> None:
     sid = store.create_session().session_id
     store.add_transcript_segments(sid, [seg("old1", 1.0), seg("old2", 2.0)])
 
     store.replace_transcript(sid, [seg("seg-00001", 5.0, text="final")])
 
     assert [s.id for s in store.get_transcript(sid)] == ["seg-00001"]
-    assert store.record_clip(sid) == 1 and store.record_clip(sid) == 2
-    assert store.add_tokens(sid, 10) == 10 and store.add_tokens(sid, 5) == 15
