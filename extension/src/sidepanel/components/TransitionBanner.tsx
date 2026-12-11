@@ -4,12 +4,14 @@ import type { FinalizationStage, RecordingState } from '../../shared/messages';
 interface TransitionBannerProps {
   recordingState: RecordingState;
   finalizationStage: FinalizationStage;
+  finalizationDetail?: string | null;
   isUploadingDemo: boolean;
 }
 
 export const TransitionBanner = memo(function TransitionBanner({
   recordingState,
   finalizationStage,
+  finalizationDetail,
   isUploadingDemo,
 }: TransitionBannerProps): ReactElement | null {
   let status: { title: string; detail: string; step: string } | null = null;
@@ -35,7 +37,8 @@ export const TransitionBanner = memo(function TransitionBanner({
   } else if (recordingState === 'finalizing' || finalizationStage === 'generating_report') {
     status = {
       title: 'Generating final report with Gemini…',
-      detail: 'Creating clean transcript, summary, action items & follow-up email',
+      detail:
+        finalizationDetail ?? 'Creating clean transcript, summary, action items & follow-up email',
       step: 'Step 2 of 2',
     };
   }

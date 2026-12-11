@@ -41,6 +41,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   private pcmFloatOffset = 0;
 
   private bypass = false;
+  private reportVad = false;
   private destroyed = false;
 
   private readonly inRing = new Float32Array(RING_CAPACITY);
@@ -60,6 +61,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   constructor(options?: { processorOptions?: Record<string, unknown> }) {
     super();
     this.bypass = Boolean(options?.processorOptions?.bypass);
+    this.reportVad = Boolean(options?.processorOptions?.reportVad);
 
     try {
       const wasm = createRNNWasmModuleSync();
@@ -141,21 +143,22 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
         outputChannel[i] = s;
         sumSq += s * s;
       }
-      const rms = Math.sqrt(sumSq / blockSize);
-      if (rms > this.maxRmsInWindow) this.maxRmsInWindow = rms;
-      // Treat bypassed audio above a light speech floor as speech so VAD gating stays permissive
-      const pseudoVad = rms >= 0.014 ? 0.9 : 0;
-      if (pseudoVad > this.maxVadInWindow) this.maxVadInWindow = pseudoVad;
-      this.framesSinceReport += 1;
-      if (this.framesSinceReport >= 35) {
-        this.port.postMessage({
-          type: 'vad',
-          vad: this.maxVadInWindow,
-          rms: this.maxRmsInWindow,
-        });
-        this.framesSinceReport = 0;
-        this.maxVadInWindow = 0;
-        this.maxRmsInWindow = 0;
+      if (this.reportVad) {
+        const rms = Math.sqrt(sumSq / blockSize);
+        if (rms > this.maxRmsInWindow) this.maxRmsInWindow = rms;
+        const pseudoVad = rms >= 0.014 ? 0.9 : 0;
+        if (pseudoVad > this.maxVadInWindow) this.maxVadInWindow = pseudoVad;
+        this.framesSinceReport += 1;
+        if (this.framesSinceReport >= 35) {
+          this.port.postMessage({
+            type: 'vad',
+            vad: this.maxVadInWindow,
+            rms: this.maxRmsInWindow,
+          });
+          this.framesSinceReport = 0;
+          this.maxVadInWindow = 0;
+          this.maxRmsInWindow = 0;
+        }
       }
       return true;
     }
@@ -186,7 +189,8 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
 
       let sumSq = 0;
       for (let i = 0; i < RNNOISE_FRAME_SIZE; i += 1) {
-        const normalized = Math.max(-1, Math.min(1, outHeap[base + i] / PCM_SCALE));
+        const raw = outHeap[base + i] / PCM_SCALE;
+        const normalized = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
         sumSq += normalized * normalized;
         if (this.outCount < RING_CAPACITY) {
           this.outRing[this.outWrite] = normalized;
@@ -195,20 +199,22 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
         }
       }
 
-      const rms = Math.sqrt(sumSq / RNNOISE_FRAME_SIZE);
-      if (vad > this.maxVadInWindow) this.maxVadInWindow = vad;
-      if (rms > this.maxRmsInWindow) this.maxRmsInWindow = rms;
+      if (this.reportVad) {
+        const rms = Math.sqrt(sumSq / RNNOISE_FRAME_SIZE);
+        if (vad > this.maxVadInWindow) this.maxVadInWindow = vad;
+        if (rms > this.maxRmsInWindow) this.maxRmsInWindow = rms;
 
-      this.framesSinceReport += 1;
-      if (this.framesSinceReport >= VAD_REPORT_INTERVAL_FRAMES) {
-        this.port.postMessage({
-          type: 'vad',
-          vad: this.maxVadInWindow,
-          rms: this.maxRmsInWindow,
-        });
-        this.framesSinceReport = 0;
-        this.maxVadInWindow = 0;
-        this.maxRmsInWindow = 0;
+        this.framesSinceReport += 1;
+        if (this.framesSinceReport >= VAD_REPORT_INTERVAL_FRAMES) {
+          this.port.postMessage({
+            type: 'vad',
+            vad: this.maxVadInWindow,
+            rms: this.maxRmsInWindow,
+          });
+          this.framesSinceReport = 0;
+          this.maxVadInWindow = 0;
+          this.maxRmsInWindow = 0;
+        }
       }
     }
 

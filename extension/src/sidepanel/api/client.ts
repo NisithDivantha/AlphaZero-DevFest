@@ -9,6 +9,7 @@ import type {
   InsightLanguage,
   SessionCreateResponse,
 } from '../../shared/messages';
+import { pollFinalizeJob, submitFinalizeJob } from '../../shared/finalizeJob';
 
 export const DEFAULT_API_BASE_URL = 'http://localhost:8000';
 
@@ -137,15 +138,13 @@ export async function finalizeWithDemoAudio(
   baseUrl = DEFAULT_API_BASE_URL,
 ): Promise<FinalMeetingReport> {
   const formData = new FormData();
-  formData.append('audio', file, file.name);
+  // The demo file stands in for the remote (meeting) track.
+  formData.append('remote_audio', file, file.name);
   formData.append('output_language', outputLanguage);
   if (title?.trim()) {
     formData.append('title', title.trim());
   }
 
-  const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/finalize`, {
-    method: 'POST',
-    body: formData,
-  });
-  return parseJsonOrThrow<FinalMeetingReport>(response);
+  const job = await submitFinalizeJob(baseUrl, sessionId, formData);
+  return pollFinalizeJob(baseUrl, job.job_id);
 }

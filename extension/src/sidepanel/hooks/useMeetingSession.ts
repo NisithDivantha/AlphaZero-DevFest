@@ -26,10 +26,13 @@ import {
   parseKeywords,
 } from '../utils/speakerUtils';
 import type { ShowSnackbarFn } from './useSnackbar';
+import { captionToSegment, type CaptionConnectionState, type CaptionMessage } from '../../shared/captions';
 
 export interface MeetingSessionState {
   recordingState: RecordingState;
   finalizationStage: FinalizationStage;
+  /** Live progress text while the backend finalizes, e.g. "Transcribing audio (2 of 3)". */
+  finalizationDetail: string | null;
   sessionId: string | null;
   startedAtMs: number | null;
   isUploadingDemo: boolean;
@@ -46,11 +49,12 @@ export interface MeetingSessionState {
   isOnMeetTab: boolean;
   localUserMuted: boolean;
 
-  clipsSent: number;
-  inFlightClips: number;
-  totalTokensUsed: number;
+  /** State of the live-caption connection. */
+  captionState: CaptionConnectionState;
 
   segments: TranscriptSegment[];
+  liveSegments: TranscriptSegment[];
+  finalizedCaptionRevision: number;
   pulse: FacilitatorPulse | null;
   agendaItems: AgendaItem[];
   finalReport: FinalMeetingReport | null;
@@ -63,6 +67,7 @@ export interface MeetingSessionState {
 const INITIAL_SESSION_STATE: MeetingSessionState = {
   recordingState: 'idle',
   finalizationStage: null,
+  finalizationDetail: null,
   sessionId: null,
   startedAtMs: null,
   isUploadingDemo: false,
@@ -79,11 +84,11 @@ const INITIAL_SESSION_STATE: MeetingSessionState = {
   isOnMeetTab: false,
   localUserMuted: false,
 
-  clipsSent: 0,
-  inFlightClips: 0,
-  totalTokensUsed: 0,
+  captionState: 'idle',
 
   segments: [],
+  liveSegments: [],
+  finalizedCaptionRevision: 0,
   pulse: null,
   agendaItems: [],
   finalReport: null,
@@ -102,9 +107,9 @@ type SessionAction =
       sessionId: string | null;
       startedAtMs: number | null;
     }
-  | { type: 'FINALIZATION_PROGRESS'; stage: Exclude<FinalizationStage, null> }
-  | { type: 'SEGMENTS_RECEIVED'; segments: TranscriptSegment[] }
-  | { type: 'STATS_UPDATED'; clipsSent: number; inFlightClips: number; totalTokensUsed: number }
+  | { type: 'FINALIZATION_PROGRESS'; stage: Exclude<FinalizationStage, null>; detail?: string }
+  | { type: 'CAPTION_RECEIVED'; caption: CaptionMessage }
+  | { type: 'CAPTION_STATE'; state: CaptionConnectionState }
   | {
       type: 'SPEAKERS_LIVE';
       speakers: string[];
@@ -149,9 +154,7 @@ function sessionReducer(
         isLiveOverlap: Boolean(s.isOverlap),
         isOnMeetTab: Boolean(s.isOnMeetTab),
         localUserMuted: Boolean(s.localUserMuted),
-        clipsSent: s.clipsSent ?? 0,
-        inFlightClips: s.inFlightClips ?? 0,
-        totalTokensUsed: s.totalTokensUsed ?? 0,
+        captionState: s.captionState ?? 'idle',
         localSpeakerName: s.localUserName ?? state.localSpeakerName,
       };
     }
@@ -180,24 +183,38 @@ function sessionReducer(
       return {
         ...state,
         finalizationStage: action.stage,
+        finalizationDetail: action.detail ?? null,
         recordingState: action.stage === 'generating_report' ? 'finalizing' : 'stopping',
         activeSpeakers: [],
         isLiveOverlap: false,
       };
 
-    case 'SEGMENTS_RECEIVED':
+    case 'CAPTION_RECEIVED': {
+      // The segment id is the utterance id, so a later update (an updated interim or the
+      // final) replaces the earlier one in place. If screen sharing hides the remote tile
+      // highlight in a 1-on-1 call, attribute the unlabelled remote caption to the sole remote participant.
+      const localKey = state.localSpeakerName.trim().toLowerCase();
+      const knownRemotes = state.detectedSpeakers.filter((name) => {
+        const key = name.trim().toLowerCase();
+        return (
+          key !== localKey &&
+          key !== 'you' &&
+          !/^(remote|unknown|speaker\s+\d+)$/i.test(key)
+        );
+      });
+      const remoteFallback = knownRemotes.length === 1 ? knownRemotes[0] : 'Unknown';
       return {
         ...state,
-        segments: mergeTranscriptSegments(state.segments, action.segments),
+        finalizedCaptionRevision:
+          state.finalizedCaptionRevision + (action.caption.final ? 1 : 0),
+        segments: mergeTranscriptSegments(state.segments, [
+          captionToSegment(action.caption, state.localSpeakerName, remoteFallback),
+        ]),
       };
+    }
 
-    case 'STATS_UPDATED':
-      return {
-        ...state,
-        clipsSent: action.clipsSent,
-        inFlightClips: action.inFlightClips,
-        totalTokensUsed: action.totalTokensUsed,
-      };
+    case 'CAPTION_STATE':
+      return { ...state, captionState: action.state };
 
     case 'SPEAKERS_LIVE': {
       const incoming = mergeUniqueSpeakers(
@@ -226,7 +243,11 @@ function sessionReducer(
         ? state
         : { ...state, isOnMeetTab: action.isOnMeetTab };
 
-    case 'FINALIZATION_COMPLETE':
+    case 'FINALIZATION_COMPLETE': {
+      const preservedLive =
+        action.report.live_transcript && action.report.live_transcript.length > 0
+          ? action.report.live_transcript
+          : state.segments;
       return {
         ...state,
         finalReport: action.report,
@@ -236,6 +257,7 @@ function sessionReducer(
           action.report.clean_transcript.length > 0
             ? action.report.clean_transcript
             : state.segments,
+        liveSegments: preservedLive,
         agendaItems:
           action.report.facilitator.agenda_updates.length > 0
             ? action.report.facilitator.agenda_updates
@@ -245,6 +267,7 @@ function sessionReducer(
         activeSpeakers: [],
         isLiveOverlap: false,
       };
+    }
 
     case 'FATAL_ERROR':
       return {
@@ -271,10 +294,10 @@ function sessionReducer(
         sessionId: action.sessionId,
         agendaItems: action.agenda,
         segments: [],
+        liveSegments: [],
+        finalizedCaptionRevision: 0,
         detectedSpeakers: [],
-        clipsSent: 0,
-        inFlightClips: 0,
-        totalTokensUsed: 0,
+        captionState: 'idle',
         pulse: null,
         finalReport: null,
         lastPulseAtMs: null,
@@ -399,8 +422,20 @@ export function useMeetingSession({
 
   // Listen for relayed messages from service worker
   useEffect(() => {
-    const listener = (message: BackgroundToSidePanelMessage) => {
+    const listener = (
+      message: BackgroundToSidePanelMessage,
+      sender: chrome.runtime.MessageSender,
+    ) => {
       if (!message || typeof message !== 'object' || !('type' in message)) return;
+      // Ignore direct extension/tab broadcasts from offscreen, permissions, or Meet content scripts;
+      // the service worker processes and relays each event once to the Side Panel.
+      if (
+        sender.tab ||
+        sender.url?.includes('/offscreen/') ||
+        sender.url?.includes('/permissions/')
+      ) {
+        return;
+      }
 
       switch (message.type) {
         case 'RECORDING_STATE_CHANGED':
@@ -415,20 +450,19 @@ export function useMeetingSession({
           break;
 
         case 'FINALIZATION_PROGRESS':
-          dispatch({ type: 'FINALIZATION_PROGRESS', stage: message.stage });
-          break;
-
-        case 'TRANSCRIPT_SEGMENTS_RECEIVED':
-          dispatch({ type: 'SEGMENTS_RECEIVED', segments: message.segments });
-          break;
-
-        case 'TRANSCRIPTION_STATS_UPDATED':
           dispatch({
-            type: 'STATS_UPDATED',
-            clipsSent: message.clipsSent,
-            inFlightClips: message.inFlightClips,
-            totalTokensUsed: message.totalTokensUsed,
+            type: 'FINALIZATION_PROGRESS',
+            stage: message.stage,
+            detail: message.detail,
           });
+          break;
+
+        case 'CAPTION_UPDATE':
+          dispatch({ type: 'CAPTION_RECEIVED', caption: message.caption });
+          break;
+
+        case 'CAPTION_STATUS':
+          dispatch({ type: 'CAPTION_STATE', state: message.state });
           break;
 
         case 'ACTIVE_SPEAKERS_LIVE':

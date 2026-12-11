@@ -1,4 +1,4 @@
-# Bilingual Google Meet AI Facilitator (English · සිංහල · Code-Switched)
+# SyncScribe (English · සිංහල · Code-Switched)
 
 A Google Material Design 3 Chrome Extension (Manifest V3) backed by a Python FastAPI (`uv`) service powered by the **Google Gemini API**. Built for Sri Lankan and multilingual teams who naturally switch between **English**, **Sinhala Unicode**, and **intra-sentence Sinhala–English code-switching** inside Google Meet.
 
@@ -80,7 +80,7 @@ Load the compiled extension into Chrome:
 1. Open `chrome://extensions`
 2. Enable **Developer mode** (top right)
 3. Click **Load unpacked** and select `extension/dist`
-4. Click the extension toolbar icon on a Google Meet tab (`https://meet.google.com/*`) to open the **Meet AI Facilitator** Side Panel.
+4. Click the extension toolbar icon on a Google Meet tab (`https://meet.google.com/*`) to open the **SyncScribe** Side Panel.
 
 ---
 

@@ -13,18 +13,22 @@
 
 import type {
   BackgroundToOffscreenMessage,
-  FinalMeetingReport,
   InsightLanguage,
   OffscreenToBackgroundMessage,
-  TrackType,
-  TranscriptSegment,
 } from '../shared/messages';
+import { CaptionSocket } from '../shared/captionSocket';
+import { type CaptionChannel, captionsSocketUrl } from '../shared/captions';
+import { tryResumeAudioContext, resolveExtensionUrl, withTimeout } from './audioUtils';
+import { PcmTap } from './pcmTap';
+import pcmFramerWorkletUrl from './pcmFramerWorklet?worker&url';
 import rnnoiseWorkletUrl from './rnnoiseWorklet?worker&url';
+import {
+  describeJobProgress,
+  FinalizeJobError,
+  pollFinalizeJob,
+  submitFinalizeJob,
+} from '../shared/finalizeJob';
 
-const CHUNK_DURATION_MS = 15_000;
-const VAD_SPEECH_PROBABILITY_THRESHOLD = 0.45;
-const VAD_MIN_DENOISED_RMS = 0.008;
-const VAD_SLICE_HANGOVER_MS = 550;
 const PREFERRED_MIME_TYPES = [
   'audio/webm;codecs=opus',
   'audio/webm',
@@ -40,343 +44,308 @@ function selectSupportedMimeType(): string {
   return 'audio/webm';
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error(label)), timeoutMs);
-    promise.then(
-      (value) => {
-        window.clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        window.clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
-
-async function tryResumeAudioContext(ctx: AudioContext, timeoutMs = 800): Promise<boolean> {
-  if (ctx.state === 'running') return true;
-  try {
-    await withTimeout(ctx.resume(), timeoutMs, 'AudioContext resume timed out');
-  } catch {
-    // Ignore timeout/autoplay suspension; caller checks ctx.state
-  }
-  return (ctx.state as AudioContextState) === 'running';
-}
-
 function sendToBackground(message: OffscreenToBackgroundMessage): void {
   void chrome.runtime.sendMessage(message).catch(() => {
     // Service worker may momentarily restart; ignore
   });
 }
 
-/**
- * Manages a single audio track ("local" or "remote") with:
- * - A 15-second stop/restart MediaRecorder so every uploaded chunk is a valid standalone WebM file.
- * - A continuous MediaRecorder on the same MediaStream to retain full-session audio for finalization.
- */
-interface UploadStatsReporter {
-  onUploadStart: () => void;
-  onUploadComplete: (tokensUsed: number, serverTotalTokens?: number, serverClipsSent?: number) => void;
-  onUploadEnd: () => void;
+/** A full-meeting recording and the session time (s) of its first audio sample. */
+interface FullRecording {
+  blob: Blob;
+  startOffsetSec: number;
 }
 
-class IndependentTrackRecorder {
-  public readonly track: TrackType;
+/**
+ * Records one audio track continuously for the whole meeting. The recording is uploaded after
+ * the meeting for the final transcript; live captions use a separate PCM tap (see PcmTap).
+ */
+class FullTrackRecorder {
   private readonly stream: MediaStream;
-  private readonly sessionId: string;
-  private readonly apiBaseUrl: string;
   private readonly startedAtMs: number;
-  private readonly mimeType: string;
-  private readonly statsReporter: UploadStatsReporter;
+  private readonly mimeType = selectSupportedMimeType();
+  private recorder: MediaRecorder | null = null;
+  private blobs: Blob[] = [];
+  private startOffsetSec = 0;
 
-  private isRunning = false;
-  private isMuted = false;
-  private hadUnmutedAudioInSlice = true;
-  private useVadGating = false;
-  private hadSpeechInSlice = true;
-  private lastSpeechDetectedAtMs = 0;
-  private chunkRecorder: MediaRecorder | null = null;
-  private chunkTimer: number | null = null;
-  private fullRecorder: MediaRecorder | null = null;
-  private fullBlobs: Blob[] = [];
-  private inFlightUploads = new Set<Promise<void>>();
-
-  constructor(params: {
-    track: TrackType;
-    stream: MediaStream;
-    sessionId: string;
-    apiBaseUrl: string;
-    startedAtMs: number;
-    initialMuted?: boolean;
-    useVadGating?: boolean;
-    statsReporter: UploadStatsReporter;
-  }) {
-    this.track = params.track;
+  constructor(params: { stream: MediaStream; startedAtMs: number }) {
     this.stream = params.stream;
-    this.sessionId = params.sessionId;
-    this.apiBaseUrl = params.apiBaseUrl;
     this.startedAtMs = params.startedAtMs;
-    this.mimeType = selectSupportedMimeType();
-    this.isMuted = Boolean(params.initialMuted);
-    this.hadUnmutedAudioInSlice = !this.isMuted;
-    this.useVadGating = Boolean(params.useVadGating) && this.track === 'local';
-    this.hadSpeechInSlice = !this.useVadGating && !this.isMuted;
-    this.statsReporter = params.statsReporter;
-  }
-
-  public setMuted(muted: boolean): void {
-    this.isMuted = muted;
-    if (!muted) {
-      this.hadUnmutedAudioInSlice = true;
-      if (!this.useVadGating) {
-        this.hadSpeechInSlice = true;
-      }
-    }
-  }
-
-  public setVadGatingEnabled(enabled: boolean): void {
-    this.useVadGating = enabled && this.track === 'local';
-    if (!this.useVadGating && !this.isMuted) {
-      this.hadSpeechInSlice = true;
-    }
-  }
-
-  public reportSpeechActivity(vadScore: number, rms: number): void {
-    if (this.isMuted) return;
-    if (vadScore >= VAD_SPEECH_PROBABILITY_THRESHOLD && rms >= VAD_MIN_DENOISED_RMS) {
-      this.hadSpeechInSlice = true;
-      this.lastSpeechDetectedAtMs = Date.now();
-    }
   }
 
   public start(): void {
-    this.isRunning = true;
-    this.fullBlobs = [];
-
-    // Continuous recorder for clean full-session archive
-    this.fullRecorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
-    this.fullRecorder.ondataavailable = (event: BlobEvent) => {
+    this.blobs = [];
+    this.recorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
+    this.recorder.ondataavailable = (event: BlobEvent) => {
       if (event.data && event.data.size > 0) {
-        this.fullBlobs.push(event.data);
+        this.blobs.push(event.data);
       }
     };
-    this.fullRecorder.start(5000);
-
-    // Independent standalone 15-second chunk loop
-    this.startNextChunkSlice();
+    // Anchor the recording to the shared session clock (same base the DOM speaker
+    // observer uses) so audio time and speaker events can be aligned after the meeting.
+    this.recorder.onstart = () => {
+      this.startOffsetSec = Number(((Date.now() - this.startedAtMs) / 1000).toFixed(3));
+    };
+    this.recorder.start(5000);
   }
 
-  private startNextChunkSlice(): void {
-    if (!this.isRunning) return;
-
-    const chunkStartSec = Math.max(
-      0,
-      Number(((Date.now() - this.startedAtMs) / 1000).toFixed(2)),
-    );
-    const sliceParts: Blob[] = [];
-    this.hadUnmutedAudioInSlice = !this.isMuted;
-    // Preserve speech across 15s slice boundary via short hangover window
-    this.hadSpeechInSlice = this.useVadGating
-      ? !this.isMuted && Date.now() - this.lastSpeechDetectedAtMs <= VAD_SLICE_HANGOVER_MS
-      : !this.isMuted;
-
-    const recorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
-    this.chunkRecorder = recorder;
-
-    recorder.ondataavailable = (event: BlobEvent) => {
-      if (event.data && event.data.size > 0) {
-        sliceParts.push(event.data);
-      }
-    };
-
-    recorder.onstop = () => {
-      const hasValidLocalAudio =
-        this.hadUnmutedAudioInSlice && (!this.useVadGating || this.hadSpeechInSlice);
-      const shouldUpload = this.track === 'remote' || hasValidLocalAudio;
-      if (shouldUpload && sliceParts.length > 0) {
-        const chunkBlob = new Blob(sliceParts, { type: this.mimeType });
-        if (chunkBlob.size > 512) {
-          const uploadPromise = this.uploadChunk(chunkBlob, chunkStartSec);
-          this.inFlightUploads.add(uploadPromise);
-          void uploadPromise.finally(() => {
-            this.inFlightUploads.delete(uploadPromise);
-          });
-        }
-      }
-
-      if (this.isRunning) {
-        this.startNextChunkSlice();
-      }
-    };
-
-    recorder.start();
-    this.chunkTimer = window.setTimeout(() => {
-      if (recorder.state === 'recording') {
-        recorder.stop();
-      }
-    }, CHUNK_DURATION_MS);
-  }
-
-  private async uploadChunk(blob: Blob, chunkStartSec: number): Promise<void> {
-    const formData = new FormData();
-    formData.append('audio', blob, `${this.track}-${Math.round(chunkStartSec)}.webm`);
-    formData.append('track', this.track);
-    formData.append('chunk_start_sec', String(chunkStartSec));
-
-    this.statsReporter.onUploadStart();
-    try {
-      const response = await fetch(
-        `${this.apiBaseUrl}/api/sessions/${this.sessionId}/transcribe-chunk`,
-        {
-          method: 'POST',
-          body: formData,
-        },
-      );
-
-      if (!response.ok) {
-        const detail = await response.text().catch(() => response.statusText);
-        sendToBackground({
-          type: 'EXTENSION_WARNING',
-          code: 'CHUNK_TRANSCRIBE_FAILED',
-          message: `Chunk transcription warning (${response.status}): ${detail.slice(0, 140)}`,
-        });
-        return;
-      }
-
-      const payload = (await response.json()) as {
-        segments?: TranscriptSegment[];
-        tokens_used?: number;
-        total_tokens_used?: number;
-        clips_sent?: number;
-      };
-      this.statsReporter.onUploadComplete(
-        payload.tokens_used ?? 0,
-        payload.total_tokens_used,
-        payload.clips_sent,
-      );
-      if (payload.segments && payload.segments.length > 0) {
-        sendToBackground({
-          type: 'TRANSCRIPT_SEGMENTS_RECEIVED',
-          sessionId: this.sessionId,
-          segments: payload.segments,
-          track: this.track,
-        });
-      }
-    } catch {
-      sendToBackground({
-        type: 'EXTENSION_WARNING',
-        code: 'BACKEND_UNREACHABLE',
-        message: 'Backend server unreachable at localhost:8000. Check that FastAPI is running.',
+  public async stopAndGetFullRecording(): Promise<FullRecording | null> {
+    const active = this.recorder;
+    if (active && active.state !== 'inactive') {
+      await new Promise<void>((resolve) => {
+        active.addEventListener('stop', () => resolve(), { once: true });
+        active.stop();
       });
-    } finally {
-      this.statsReporter.onUploadEnd();
     }
-  }
-
-  public async stopAndGetFullRecording(): Promise<Blob | null> {
-    this.isRunning = false;
-
-    if (this.chunkTimer !== null) {
-      window.clearTimeout(this.chunkTimer);
-      this.chunkTimer = null;
-    }
-
-    const stopPromises: Promise<void>[] = [];
-
-    if (this.chunkRecorder && this.chunkRecorder.state !== 'inactive') {
-      const activeChunk = this.chunkRecorder;
-      stopPromises.push(
-        new Promise<void>((resolve) => {
-          activeChunk.addEventListener('stop', () => resolve(), { once: true });
-          activeChunk.stop();
-        }),
-      );
-    }
-
-    if (this.fullRecorder && this.fullRecorder.state !== 'inactive') {
-      const activeFull = this.fullRecorder;
-      stopPromises.push(
-        new Promise<void>((resolve) => {
-          activeFull.addEventListener('stop', () => resolve(), { once: true });
-          activeFull.stop();
-        }),
-      );
-    }
-
-    await Promise.all(stopPromises);
-
-    // Wait briefly for in-flight chunk uploads before finalization
-    if (this.inFlightUploads.size > 0) {
-      await Promise.race([
-        Promise.allSettled(Array.from(this.inFlightUploads)),
-        new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
-      ]);
-    }
-
     for (const mediaTrack of this.stream.getTracks()) {
       mediaTrack.stop();
     }
-
-    if (this.fullBlobs.length === 0) return null;
-    return new Blob(this.fullBlobs, { type: this.mimeType });
+    if (this.blobs.length === 0) return null;
+    return {
+      blob: new Blob(this.blobs, { type: this.mimeType }),
+      startOffsetSec: this.startOffsetSec,
+    };
   }
 }
 
 class DualStreamAudioController {
   private audioContext: AudioContext | null = null;
+  private tabSource: MediaStreamAudioSourceNode | null = null;
   private localAudioContext: AudioContext | null = null;
+  private localSource: MediaStreamAudioSourceNode | null = null;
   private localHighPassFilter: BiquadFilterNode | null = null;
+  private localLowPassFilter: BiquadFilterNode | null = null;
   private rnnoiseNode: AudioWorkletNode | null = null;
   private localGainNode: GainNode | null = null;
-  private remoteRecorder: IndependentTrackRecorder | null = null;
-  private localRecorder: IndependentTrackRecorder | null = null;
+  private localDest: MediaStreamAudioDestinationNode | null = null;
+  private localSink: GainNode | null = null;
+  private remoteRecorder: FullTrackRecorder | null = null;
+  private localRecorder: FullTrackRecorder | null = null;
+  private captionSocket: CaptionSocket | null = null;
+  private remoteTap: PcmTap | null = null;
+  private localTap: PcmTap | null = null;
   private localStream: MediaStream | null = null;
   private localUserMuted = false;
   private noiseReductionEnabled = true;
-  private rnnoiseReady = false;
   private isCapturing = false;
-  private currentSessionId = '';
-  private clipsSent = 0;
-  private inFlightClips = 0;
-  private totalTokensUsed = 0;
+  private captureGeneration = 0;
+  private captureStartedAtMs = 0;
+  private localMicAcquiredAtMs = 0;
+  private localRecoveryInFlight = false;
+  private localRecoveryTimestamps: number[] = [];
 
-  private emitStats(): void {
-    if (!this.currentSessionId) return;
-    sendToBackground({
-      type: 'TRANSCRIPTION_STATS_UPDATED',
-      sessionId: this.currentSessionId,
-      clipsSent: this.clipsSent,
-      inFlightClips: this.inFlightClips,
-      totalTokensUsed: this.totalTokensUsed,
+  private async acquireLocalMicStream(useBrowserAec: boolean): Promise<MediaStream> {
+    return navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: useBrowserAec,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+      video: false,
     });
   }
 
-  private createStatsReporter(): UploadStatsReporter {
-    return {
-      onUploadStart: () => {
-        this.clipsSent += 1;
-        this.inFlightClips += 1;
-        this.emitStats();
-      },
-      onUploadComplete: (tokensUsed, serverTotalTokens, serverClipsSent) => {
-        if (typeof serverTotalTokens === 'number' && serverTotalTokens >= this.totalTokensUsed) {
-          this.totalTokensUsed = serverTotalTokens;
-        } else {
-          this.totalTokensUsed += Math.max(0, tokensUsed);
+  private attachLocalTrackRecovery(stream: MediaStream, generation: number): void {
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        if (!this.isCapturing || generation !== this.captureGeneration) {
+          return;
         }
-        if (typeof serverClipsSent === 'number' && serverClipsSent > this.clipsSent) {
-          this.clipsSent = serverClipsSent;
+        void this.recoverLocalMicrophone(generation);
+      };
+    }
+  }
+
+  /**
+   * Automatically re-acquires the local microphone if Chromium/PipeWire/OS unexpectedly
+   * ends the MediaStreamTrack mid-meeting, seamlessly re-wiring localSource into the
+   * existing local Web Audio graph so live captions and full recording continue uninterrupted.
+   */
+  private async recoverLocalMicrophone(generation: number): Promise<void> {
+    if (this.localRecoveryInFlight || !this.isCapturing || generation !== this.captureGeneration) {
+      return;
+    }
+
+    const now = Date.now();
+    this.localRecoveryTimestamps = this.localRecoveryTimestamps.filter((ts) => now - ts < 60_000);
+    if (this.localRecoveryTimestamps.length >= 6) {
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'MIC_RECOVERY_EXHAUSTED',
+        message: 'Local microphone stream ended repeatedly. Check your microphone connection.',
+      });
+      return;
+    }
+    this.localRecoveryTimestamps.push(now);
+    this.localRecoveryInFlight = true;
+
+    // An early drop (<60s after acquisition) on Linux/PipeWire is commonly triggered by
+    // Chromium's WebRTC AEC loopback conflicting with tabCapture playback; fall back to
+    // raw AGC capture and let our RNNoise AudioWorklet + HPF handle noise suppression.
+    const droppedEarly = now - this.localMicAcquiredAtMs < 60_000;
+    const retryDelaysMs = [150, 500, 1500];
+
+    try {
+      let recoveredStream: MediaStream | null = null;
+      for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+        if (!this.isCapturing || generation !== this.captureGeneration) {
+          return;
         }
-        this.emitStats();
-      },
-      onUploadEnd: () => {
-        this.inFlightClips = Math.max(0, this.inFlightClips - 1);
-        this.emitStats();
-      },
-    };
+        const useBrowserAec = !droppedEarly && attempt === 0;
+        try {
+          recoveredStream = await this.acquireLocalMicStream(useBrowserAec);
+          break;
+        } catch {
+          // Retry with backoff
+        }
+      }
+
+      if (!recoveredStream) {
+        return;
+      }
+
+      if (!this.isCapturing || generation !== this.captureGeneration) {
+        for (const track of recoveredStream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+
+      const previousStream = this.localStream;
+      this.localStream = recoveredStream;
+      this.localMicAcquiredAtMs = Date.now();
+      for (const track of recoveredStream.getAudioTracks()) {
+        track.enabled = !this.localUserMuted;
+      }
+      this.attachLocalTrackRecovery(recoveredStream, generation);
+
+      if (this.localAudioContext && this.localHighPassFilter) {
+        if (this.localAudioContext.state === 'suspended') {
+          await tryResumeAudioContext(this.localAudioContext, 800);
+        }
+        if (this.localSource) {
+          try {
+            this.localSource.disconnect();
+          } catch {
+            // Ignore disconnect errors on ended source
+          }
+        }
+        const nextSource = this.localAudioContext.createMediaStreamSource(recoveredStream);
+        nextSource.connect(this.localHighPassFilter);
+        this.localSource = nextSource;
+      } else if (this.captionSocket) {
+        // Fallback path when localAudioContext was unavailable: re-tap the recovered stream
+        const previousTap = this.localTap;
+        this.localTap = null;
+        await previousTap?.stop();
+        if (this.isCapturing && generation === this.captureGeneration) {
+          this.localTap = await this.startCaptionTap(
+            'local',
+            recoveredStream,
+            this.captureStartedAtMs,
+            false,
+          );
+        }
+      }
+
+      if (previousStream && previousStream !== recoveredStream) {
+        for (const track of previousStream.getTracks()) {
+          track.onended = null;
+          track.stop();
+        }
+      }
+    } finally {
+      this.localRecoveryInFlight = false;
+    }
+  }
+
+  private createCaptionSocket(params: {
+    sessionId: string;
+    apiBaseUrl: string;
+    startedAtMs: number;
+  }): CaptionSocket {
+    return new CaptionSocket({
+      url: captionsSocketUrl(params.apiBaseUrl, params.sessionId),
+      nowSec: () => (Date.now() - params.startedAtMs) / 1000,
+      onCaption: (caption) =>
+        sendToBackground({ type: 'CAPTION_UPDATE', sessionId: params.sessionId, caption }),
+      onState: (state) =>
+        sendToBackground({ type: 'CAPTION_STATUS', sessionId: params.sessionId, state }),
+      onError: (code, message) =>
+        sendToBackground({
+          type: 'EXTENSION_WARNING',
+          code: `CAPTIONS_${code.toUpperCase()}`,
+          message: `Live captions: ${message}`,
+        }),
+    });
+  }
+
+  /**
+   * Start streaming one channel's audio to the caption socket. Live captions are best-effort:
+   * a failure here is reported but never stops the recording used for the final transcript.
+   */
+  private async startCaptionTap(
+    channel: CaptionChannel,
+    stream: MediaStream,
+    startedAtMs: number,
+    registerChannel = true,
+  ): Promise<PcmTap | null> {
+    const socket = this.captionSocket;
+    if (!socket) return null;
+    if (registerChannel) {
+      socket.addChannel(channel, (Date.now() - startedAtMs) / 1000);
+    }
+    try {
+      return await PcmTap.start(stream, pcmFramerWorkletUrl, (pcm) => socket.push(channel, pcm));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'unknown error';
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'CAPTIONS_TAP_FAILED',
+        message: `Live captions unavailable for the ${channel} audio: ${reason}`,
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Tap an AudioNode directly inside an already-running AudioContext (used for the denoised
+   * local mic graph so audio stays on a single clock without a cross-context MediaStream hop).
+   */
+  private async startCaptionTapFromNode(
+    channel: CaptionChannel,
+    context: AudioContext,
+    sourceNode: AudioNode,
+    startedAtMs: number,
+  ): Promise<PcmTap | null> {
+    const socket = this.captionSocket;
+    if (!socket) return null;
+    socket.addChannel(channel, (Date.now() - startedAtMs) / 1000);
+    try {
+      return await PcmTap.attachToNode(context, sourceNode, pcmFramerWorkletUrl, (pcm) =>
+        socket.push(channel, pcm),
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'unknown error';
+      sendToBackground({
+        type: 'EXTENSION_WARNING',
+        code: 'CAPTIONS_TAP_FAILED',
+        message: `Live captions unavailable for the ${channel} audio: ${reason}`,
+      });
+      return null;
+    }
+  }
+
+  /** Stop audio capture for captions, then let the server flush pending captions (bounded). */
+  private async stopCaptions(flushTimeoutMs: number): Promise<void> {
+    const taps = [this.remoteTap, this.localTap];
+    this.remoteTap = null;
+    this.localTap = null;
+    await Promise.all(taps.map((tap) => tap?.stop()));
+    const socket = this.captionSocket;
+    this.captionSocket = null;
+    await socket?.stop(flushTimeoutMs);
   }
 
   public setLocalMicMuted(muted: boolean): void {
@@ -392,7 +361,6 @@ class DualStreamAudioController {
         track.enabled = !muted;
       }
     }
-    this.localRecorder?.setMuted(muted);
   }
 
   public setNoiseReductionEnabled(enabled: boolean): void {
@@ -406,7 +374,6 @@ class DualStreamAudioController {
     if (this.rnnoiseNode) {
       this.rnnoiseNode.port.postMessage({ type: 'set_bypass', bypass: !enabled });
     }
-    this.localRecorder?.setVadGatingEnabled(enabled && this.rnnoiseReady);
   }
 
   public async startCapture(params: {
@@ -422,14 +389,18 @@ class DualStreamAudioController {
       await this.teardownStreamsOnly();
     }
 
-    this.currentSessionId = params.sessionId;
+    this.captureGeneration += 1;
+    const generation = this.captureGeneration;
+    this.captureStartedAtMs = params.startedAtMs;
+    this.localRecoveryTimestamps = [];
+    this.localRecoveryInFlight = false;
     this.localUserMuted = Boolean(params.localUserMuted);
     this.noiseReductionEnabled = params.noiseReductionEnabled ?? true;
-    this.rnnoiseReady = false;
-    this.clipsSent = 0;
-    this.inFlightClips = 0;
-    this.totalTokensUsed = 0;
-    const statsReporter = this.createStatsReporter();
+
+    // Live captions: both channels are streamed as 16 kHz PCM over one WebSocket. The socket
+    // connects only after both channels are registered, so its start offsets are accurate.
+    const captionSocket = this.createCaptionSocket(params);
+    this.captionSocket = captionSocket;
 
     // 1. Capture Remote Google Meet Tab Audio via tabCapture or desktopCapture fallback
     let remoteStream: MediaStream;
@@ -452,6 +423,7 @@ class DualStreamAudioController {
       tabSource.connect(audioContext.destination);
       await tryResumeAudioContext(audioContext, 800);
       this.audioContext = audioContext;
+      this.tabSource = tabSource;
     } else {
       const desktopConstraints = {
         audio: {
@@ -485,29 +457,20 @@ class DualStreamAudioController {
       remoteStream = new MediaStream(audioTracks);
     }
 
-    // 3. Start independent remote MediaRecorder loop
-    this.remoteRecorder = new IndependentTrackRecorder({
-      track: 'remote',
+    // 3. Record the full remote track (for the final transcript) and tap it for live captions
+    this.remoteRecorder = new FullTrackRecorder({
       stream: remoteStream,
-      sessionId: params.sessionId,
-      apiBaseUrl: params.apiBaseUrl,
       startedAtMs: params.startedAtMs,
-      statsReporter,
     });
     this.remoteRecorder.start();
+    this.remoteTap = await this.startCaptionTap('remote', remoteStream, params.startedAtMs);
 
     // 4. Capture Local User Microphone in a completely separate MediaStream (NEVER mixed to mono)
     let micEnabled = false;
     let micWarning: string | undefined;
     try {
-      const localStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
+      const localStream = await this.acquireLocalMicStream(true);
+      this.localMicAcquiredAtMs = Date.now();
 
       // Apply the latest mute & noise-reduction state (may have been updated while getUserMedia
       // was resolving). Route through an isolated 48 kHz local Web Audio graph:
@@ -518,10 +481,10 @@ class DualStreamAudioController {
       for (const track of localStream.getAudioTracks()) {
         track.enabled = !mutedNow;
       }
+      this.attachLocalTrackRecovery(localStream, generation);
       this.localStream = localStream;
 
       let recorderStream: MediaStream = localStream;
-      let workletLoaded = false;
 
       let localAudioContext: AudioContext | null = null;
       try {
@@ -546,16 +509,14 @@ class DualStreamAudioController {
         const localGainNode = localAudioContext.createGain();
         localGainNode.gain.setValueAtTime(mutedNow ? 0 : 1, localAudioContext.currentTime);
         const localDest = localAudioContext.createMediaStreamDestination();
+        // Keep the 48 kHz graph continuously pulled by Chrome without looping mic audio back to speakers.
+        const localSink = localAudioContext.createGain();
+        localSink.gain.setValueAtTime(0, localAudioContext.currentTime);
 
         localSource.connect(highPassFilter);
 
         try {
-          const resolvedWorkletUrl =
-            rnnoiseWorkletUrl.startsWith('http://') ||
-            rnnoiseWorkletUrl.startsWith('https://') ||
-            rnnoiseWorkletUrl.startsWith('chrome-extension://')
-              ? rnnoiseWorkletUrl
-              : chrome.runtime.getURL(rnnoiseWorkletUrl.replace(/^\//, ''));
+          const resolvedWorkletUrl = resolveExtensionUrl(rnnoiseWorkletUrl);
           await withTimeout(
             localAudioContext.audioWorklet.addModule(resolvedWorkletUrl),
             2500,
@@ -570,29 +531,10 @@ class DualStreamAudioController {
             },
           });
 
-          rnnoiseNode.port.onmessage = (
-            event: MessageEvent<
-              | { type: 'ready'; ok: boolean; error?: string }
-              | { type: 'vad'; vad: number; rms: number }
-            >,
-          ) => {
-            const msg = event.data;
-            if (!msg || typeof msg !== 'object') return;
-            if (msg.type === 'ready') {
-              this.rnnoiseReady = Boolean(msg.ok);
-              this.localRecorder?.setVadGatingEnabled(
-                this.noiseReductionEnabled && this.rnnoiseReady,
-              );
-            } else if (msg.type === 'vad') {
-              this.localRecorder?.reportSpeechActivity(msg.vad, msg.rms);
-            }
-          };
-
           highPassFilter.connect(rnnoiseNode);
           rnnoiseNode.connect(localGainNode);
           this.rnnoiseNode = rnnoiseNode;
-          this.rnnoiseReady = true;
-          workletLoaded = true;
+          this.localLowPassFilter = null;
         } catch {
           // Graceful fallback: pure Web Audio DSP (high-pass + low-pass)
           const lowPass = localAudioContext.createBiquadFilter();
@@ -601,13 +543,19 @@ class DualStreamAudioController {
           highPassFilter.connect(lowPass);
           lowPass.connect(localGainNode);
           this.rnnoiseNode = null;
-          this.rnnoiseReady = false;
+          this.localLowPassFilter = lowPass;
         }
 
         localGainNode.connect(localDest);
+        localGainNode.connect(localSink);
+        localSink.connect(localAudioContext.destination);
+        // Retain strong references to every node so V8 GC cannot collect localSource/localDest mid-call.
         this.localAudioContext = localAudioContext;
+        this.localSource = localSource;
         this.localHighPassFilter = highPassFilter;
         this.localGainNode = localGainNode;
+        this.localDest = localDest;
+        this.localSink = localSink;
         recorderStream = localDest.stream;
       } else {
         // Offscreen AudioContext remained suspended; fall back directly to localStream
@@ -618,24 +566,32 @@ class DualStreamAudioController {
           // Ignore close error
         }
         this.localAudioContext = null;
+        this.localSource = null;
         this.localHighPassFilter = null;
+        this.localLowPassFilter = null;
         this.localGainNode = null;
+        this.localDest = null;
+        this.localSink = null;
         this.rnnoiseNode = null;
-        this.rnnoiseReady = false;
       }
 
-      this.localRecorder = new IndependentTrackRecorder({
-        track: 'local',
+      this.localRecorder = new FullTrackRecorder({
         stream: recorderStream,
-        sessionId: params.sessionId,
-        apiBaseUrl: params.apiBaseUrl,
         startedAtMs: params.startedAtMs,
-        initialMuted: mutedNow,
-        useVadGating: nrEnabledNow && workletLoaded,
-        statsReporter,
       });
       this.localRecorder.start();
       micEnabled = true;
+      // Tap directly from localGainNode inside localAudioContext when active so Chrome never
+      // stalls across a MediaStreamAudioDestinationNode -> second AudioContext boundary.
+      this.localTap =
+        this.localAudioContext && this.localGainNode
+          ? await this.startCaptionTapFromNode(
+              'local',
+              this.localAudioContext,
+              this.localGainNode,
+              params.startedAtMs,
+            )
+          : await this.startCaptionTap('local', recorderStream, params.startedAtMs);
     } catch {
       micEnabled = false;
       micWarning =
@@ -647,6 +603,7 @@ class DualStreamAudioController {
       });
     }
 
+    captionSocket.connect();
     this.isCapturing = true;
     sendToBackground({
       type: 'OFFSCREEN_CAPTURE_READY',
@@ -662,55 +619,23 @@ class DualStreamAudioController {
     outputLanguage: InsightLanguage;
   }): Promise<void> {
     this.isCapturing = false;
+    this.captureGeneration += 1;
     sendToBackground({
       type: 'FINALIZATION_PROGRESS',
       sessionId: params.sessionId,
       stage: 'stopping_audio',
     });
 
-    const [remoteBlob, localBlob] = await Promise.all([
+    // Stop feeding captions first, and give the server a moment to flush the last ones. The
+    // final transcript does not depend on this: it is built from the recordings.
+    await this.stopCaptions(3000);
+
+    const [remoteRecording, localRecording] = await Promise.all([
       this.remoteRecorder ? this.remoteRecorder.stopAndGetFullRecording() : Promise.resolve(null),
       this.localRecorder ? this.localRecorder.stopAndGetFullRecording() : Promise.resolve(null),
     ]);
 
-    if (this.rnnoiseNode) {
-      try {
-        this.rnnoiseNode.port.postMessage({ type: 'destroy' });
-        this.rnnoiseNode.disconnect();
-      } catch {
-        // Ignore worklet teardown errors
-      }
-      this.rnnoiseNode = null;
-    }
-    this.rnnoiseReady = false;
-    this.localHighPassFilter = null;
-    if (this.localStream) {
-      for (const track of this.localStream.getTracks()) {
-        track.stop();
-      }
-    }
-    this.remoteRecorder = null;
-    this.localRecorder = null;
-    this.localStream = null;
-    this.localGainNode = null;
-
-    if (this.localAudioContext) {
-      try {
-        await this.localAudioContext.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.localAudioContext = null;
-    }
-
-    if (this.audioContext) {
-      try {
-        await this.audioContext.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.audioContext = null;
-    }
+    await this.releaseAudioGraphs();
 
     sendToBackground({
       type: 'FINALIZATION_PROGRESS',
@@ -718,56 +643,55 @@ class DualStreamAudioController {
       stage: 'generating_report',
     });
 
-    // Finalize session on backend via Gemini File API (prefer remote full audio, fallback to local)
-    const finalAudioBlob = remoteBlob ?? localBlob;
+    // Send both tracks: the backend diarizes the remote mix and treats the local track as
+    // the local user. Offsets align each recording with the DOM speaker timeline.
     const formData = new FormData();
     formData.append('output_language', params.outputLanguage);
-    if (finalAudioBlob && finalAudioBlob.size > 0) {
-      formData.append('audio', finalAudioBlob, `meeting-${params.sessionId}.webm`);
+    if (remoteRecording && remoteRecording.blob.size > 0) {
+      formData.append('remote_audio', remoteRecording.blob, `remote-${params.sessionId}.webm`);
+      formData.append('remote_audio_offset_sec', String(remoteRecording.startOffsetSec));
+    }
+    if (localRecording && localRecording.blob.size > 0) {
+      formData.append('local_audio', localRecording.blob, `local-${params.sessionId}.webm`);
+      formData.append('local_audio_offset_sec', String(localRecording.startOffsetSec));
     }
 
     try {
-      const response = await fetch(
-        `${params.apiBaseUrl}/api/sessions/${params.sessionId}/finalize`,
-        {
-          method: 'POST',
-          body: formData,
-        },
-      );
-
-      if (!response.ok) {
-        const detail = await response.text().catch(() => response.statusText);
-        sendToBackground({
-          type: 'EXTENSION_ERROR',
-          code: 'FINALIZE_FAILED',
-          message: `Finalization failed (${response.status}): ${detail.slice(0, 180)}`,
-          recoverable: false,
-        });
-        return;
-      }
-
-      const report = (await response.json()) as FinalMeetingReport;
+      const job = await submitFinalizeJob(params.apiBaseUrl, params.sessionId, formData);
+      const report = await pollFinalizeJob(params.apiBaseUrl, job.job_id, {
+        onProgress: (current) =>
+          sendToBackground({
+            type: 'FINALIZATION_PROGRESS',
+            sessionId: params.sessionId,
+            stage: 'generating_report',
+            detail: describeJobProgress(current),
+          }),
+      });
       sendToBackground({
         type: 'FINALIZATION_COMPLETE',
         sessionId: params.sessionId,
         report,
       });
-    } catch {
-      sendToBackground({
-        type: 'EXTENSION_ERROR',
-        code: 'BACKEND_OFFLINE',
-        message: 'Could not reach backend to finalize meeting report.',
-        recoverable: false,
-      });
+    } catch (error) {
+      if (error instanceof FinalizeJobError) {
+        sendToBackground({
+          type: 'EXTENSION_ERROR',
+          code: 'FINALIZE_FAILED',
+          message: `Final transcript failed: ${error.message.slice(0, 180)}. Your audio was kept on the server (job ${error.jobId}).`,
+          recoverable: false,
+        });
+      } else {
+        sendToBackground({
+          type: 'EXTENSION_ERROR',
+          code: 'BACKEND_OFFLINE',
+          message: 'Could not reach backend to finalize meeting report.',
+          recoverable: false,
+        });
+      }
     }
   }
 
-  private async teardownStreamsOnly(): Promise<void> {
-    this.isCapturing = false;
-    await Promise.all([
-      this.remoteRecorder?.stopAndGetFullRecording(),
-      this.localRecorder?.stopAndGetFullRecording(),
-    ]);
+  private async releaseAudioGraphs(): Promise<void> {
     if (this.rnnoiseNode) {
       try {
         this.rnnoiseNode.port.postMessage({ type: 'destroy' });
@@ -777,22 +701,45 @@ class DualStreamAudioController {
       }
       this.rnnoiseNode = null;
     }
-    this.rnnoiseReady = false;
+
+    for (const node of [
+      this.tabSource,
+      this.localSource,
+      this.localHighPassFilter,
+      this.localLowPassFilter,
+      this.localGainNode,
+      this.localDest,
+      this.localSink,
+    ]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    this.tabSource = null;
+    this.localSource = null;
     this.localHighPassFilter = null;
+    this.localLowPassFilter = null;
+    this.localGainNode = null;
+    this.localDest = null;
+    this.localSink = null;
+
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
+        track.onended = null;
         track.stop();
       }
     }
     this.remoteRecorder = null;
     this.localRecorder = null;
     this.localStream = null;
-    this.localGainNode = null;
+
     if (this.localAudioContext) {
       try {
         await this.localAudioContext.close();
       } catch {
-        // Ignore
+        // Ignore close errors
       }
       this.localAudioContext = null;
     }
@@ -800,10 +747,21 @@ class DualStreamAudioController {
       try {
         await this.audioContext.close();
       } catch {
-        // Ignore
+        // Ignore close errors
       }
       this.audioContext = null;
     }
+  }
+
+  private async teardownStreamsOnly(): Promise<void> {
+    this.isCapturing = false;
+    this.captureGeneration += 1;
+    await this.stopCaptions(500);
+    await Promise.all([
+      this.remoteRecorder?.stopAndGetFullRecording(),
+      this.localRecorder?.stopAndGetFullRecording(),
+    ]);
+    await this.releaseAudioGraphs();
   }
 }
 

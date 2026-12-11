@@ -30,6 +30,14 @@ function SvgIcon({
   );
 }
 
+export function LiveVoiceIcon(props: IconProps): ReactElement {
+  return (
+    <SvgIcon {...props}>
+      <path d="M7 9a1 1 0 0 1 1 1v4a1 1 0 1 1-2 0v-4a1 1 0 0 1 1-1zm5-4a1 1 0 0 1 1 1v12a1 1 0 1 1-2 0V6a1 1 0 0 1 1-1zm5 4a1 1 0 0 1 1 1v4a1 1 0 1 1-2 0v-4a1 1 0 0 1 1-1zM3 11a1 1 0 0 1 1 1 1 1 0 1 1-2 0 1 1 0 0 1 1-1zm18 0a1 1 0 0 1 1 1 1 1 0 1 1-2 0 1 1 0 0 1 1-1z" />
+    </SvgIcon>
+  );
+}
+
 export function SparklesIcon(props: IconProps): ReactElement {
   return (
     <SvgIcon {...props}>

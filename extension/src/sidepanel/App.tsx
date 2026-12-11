@@ -74,7 +74,7 @@ export default function App(): ReactElement {
     useFacilitatorPulse({
       sessionId: session.sessionId,
       recordingState: session.recordingState,
-      segmentsCount: session.segments.length,
+      transcriptRevision: session.finalizedCaptionRevision,
       insightLanguage,
       onPulseReceived: applyPulse,
       showSnackbar,
@@ -144,16 +144,22 @@ export default function App(): ReactElement {
   ]);
 
   const allDetectedSpeakers = useMemo(() => {
+    const isGenericSpeaker = (name: string): boolean =>
+      /^(remote|unknown|speaker\s+\d+)$/i.test(name.trim());
+
     const transcriptSpeakers: string[] = [];
     for (const seg of session.segments) {
-      transcriptSpeakers.push(seg.speaker);
       if (seg.overlap_speakers.length > 0) {
-        transcriptSpeakers.push(...seg.overlap_speakers);
+        for (const name of seg.overlap_speakers) {
+          if (!isGenericSpeaker(name)) transcriptSpeakers.push(name);
+        }
+      } else if (seg.speaker && !seg.speaker.includes(' + ') && !isGenericSpeaker(seg.speaker)) {
+        transcriptSpeakers.push(seg.speaker);
       }
     }
     return mergeUniqueSpeakers(
-      session.detectedSpeakers,
-      effectiveActiveSpeakers,
+      session.detectedSpeakers.filter((name) => !isGenericSpeaker(name)),
+      effectiveActiveSpeakers.filter((name) => !isGenericSpeaker(name)),
       transcriptSpeakers,
     );
   }, [effectiveActiveSpeakers, session.detectedSpeakers, session.segments]);
@@ -167,10 +173,23 @@ export default function App(): ReactElement {
     showSnackbar,
   });
 
-  const handleSelectCitation = useCallback((citation: AskCitation) => {
-    setHighlightedCitation({ citation, nonce: Date.now() });
-    setActiveTab('transcript');
-  }, []);
+  const showFinalTranscript =
+    !isStoppingOrFinalizing &&
+    session.recordingState === 'idle' &&
+    !session.isUploadingDemo &&
+    session.segments.length > 0;
+
+  const handleSelectCitation = useCallback(
+    (citation: AskCitation) => {
+      if (!showFinalTranscript) {
+        showSnackbar('Full transcript will appear once the meeting ends.');
+        return;
+      }
+      setHighlightedCitation({ citation, nonce: Date.now() });
+      setActiveTab('transcript');
+    },
+    [showFinalTranscript, showSnackbar],
+  );
 
   const handleEnableMic = useCallback(() => {
     void requestMicPermission();
@@ -219,6 +238,7 @@ export default function App(): ReactElement {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         hasStartedFacilitator={hasStartedFacilitator}
+        showFinalTranscript={showFinalTranscript}
         transcriptCount={session.segments.length}
         actionItemCount={session.pulse?.action_items.length ?? 0}
       />
@@ -226,6 +246,7 @@ export default function App(): ReactElement {
       <TransitionBanner
         recordingState={session.recordingState}
         finalizationStage={session.finalizationStage}
+        finalizationDetail={session.finalizationDetail}
         isUploadingDemo={session.isUploadingDemo}
       />
 
@@ -233,6 +254,7 @@ export default function App(): ReactElement {
         {activeTab === 'transcript' && (
           <TranscriptTab
             segments={session.segments}
+            liveSegments={session.liveSegments}
             activeSpeakers={effectiveActiveSpeakers}
             detectedSpeakers={allDetectedSpeakers}
             mutedSpeakers={effectiveMutedSpeakers}
@@ -241,9 +263,7 @@ export default function App(): ReactElement {
             localSpeakerName={session.localSpeakerName}
             localUserMuted={session.localUserMuted}
             micMeter={micMeter}
-            clipsSent={session.clipsSent}
-            inFlightClips={session.inFlightClips}
-            totalTokensUsed={session.totalTokensUsed}
+            captionState={session.captionState}
             isLiveOverlap={effectiveIsOverlap}
             isRecording={session.recordingState === 'recording'}
             isStoppingOrFinalizing={isStoppingOrFinalizing}

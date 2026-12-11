@@ -447,28 +447,40 @@ class MeetSpeakerObserver {
   /**
    * Reads Google Meet's own microphone toggle button in the control bar (or PiP bar)
    * to authoritatively determine whether the local user is currently muted.
+   *
+   * Prioritizes explicit `data-is-muted` mic controls outside participant tiles so
+   * per-participant buttons ("Mute <Name>'s microphone") or presentation buttons
+   * never shadow the local user's own microphone state.
    */
   private detectLocalMuteState(docs: Document[]): boolean {
-    for (const doc of docs) {
-      const micButtons = doc.querySelectorAll<HTMLElement>(
-        'button[data-is-muted], button[aria-label*="microphone" i], [role="button"][data-is-muted]',
-      );
-      for (const btn of micButtons) {
-        const rect = btn.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) continue;
+    const isExcludedControl = (btn: HTMLElement, combined: string): boolean => {
+      if (btn.closest('[data-participant-id], [data-requested-participant-id]')) {
+        return true;
+      }
+      if (
+        combined.includes('camera') ||
+        combined.includes('video') ||
+        combined.includes('caption') ||
+        combined.includes('presentation') ||
+        combined.includes('settings') ||
+        combined.includes('audio options')
+      ) {
+        return true;
+      }
+      return false;
+    };
 
+    // Pass 1: Authoritative `data-is-muted` microphone toggle (visible first, then hidden/auto-hidden bar)
+    let hiddenFallback: boolean | null = null;
+    for (const doc of docs) {
+      const toggleButtons = doc.querySelectorAll<HTMLElement>(
+        'button[data-is-muted], [role="button"][data-is-muted]',
+      );
+      for (const btn of toggleButtons) {
         const label = (btn.getAttribute('aria-label') ?? '').toLowerCase();
         const tooltip = (btn.getAttribute('data-tooltip') ?? '').toLowerCase();
         const combined = `${label} ${tooltip}`;
-
-        // Only inspect microphone controls (ignore camera buttons which also use data-is-muted)
-        if (
-          combined.includes('camera') ||
-          combined.includes('video') ||
-          combined.includes('caption')
-        ) {
-          continue;
-        }
+        if (isExcludedControl(btn, combined)) continue;
 
         const isMicControl =
           combined.includes('microphone') ||
@@ -478,13 +490,53 @@ class MeetSpeakerObserver {
         if (!isMicControl) continue;
 
         const attrMuted = btn.getAttribute('data-is-muted');
-        if (attrMuted === 'true') return true;
-        if (attrMuted === 'false') return false;
+        if (attrMuted !== 'true' && attrMuted !== 'false') continue;
+        const mutedVal = attrMuted === 'true';
 
-        if (/\bturn on microphone\b|\bunmute\b/i.test(combined)) return true;
-        if (/\bturn off microphone\b|\bmute\b/i.test(combined)) return false;
+        const rect = btn.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          return mutedVal;
+        }
+        if (hiddenFallback === null) {
+          hiddenFallback = mutedVal;
+        }
       }
     }
+    if (hiddenFallback !== null) {
+      return hiddenFallback;
+    }
+
+    // Pass 2: Explicit self-microphone ARIA labels outside participant tiles
+    for (const doc of docs) {
+      const micButtons = doc.querySelectorAll<HTMLElement>(
+        'button[aria-label*="microphone" i], [role="button"][aria-label*="microphone" i]',
+      );
+      for (const btn of micButtons) {
+        const label = (btn.getAttribute('aria-label') ?? '').toLowerCase();
+        const tooltip = (btn.getAttribute('data-tooltip') ?? '').toLowerCase();
+        const combined = `${label} ${tooltip}`;
+        if (isExcludedControl(btn, combined)) continue;
+
+        if (/\bturn on microphone\b|\bunmute microphone\b|\bunmute myself\b/i.test(combined)) {
+          return true;
+        }
+        if (/\bturn off microphone\b|\bmute microphone\b|\bmute myself\b/i.test(combined)) {
+          return false;
+        }
+      }
+    }
+
+    // Pass 3: Fallback to self-tile muted badge if control bar is unavailable (e.g. compact PiP)
+    for (const doc of docs) {
+      const selfNameNode = doc.querySelector<HTMLElement>('[data-self-name]');
+      const selfTile = selfNameNode?.closest<HTMLElement>(
+        '[data-participant-id], [data-requested-participant-id]',
+      );
+      if (selfTile && this.hasVisibleMuteBadge(selfTile)) {
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -794,23 +846,24 @@ class MeetSpeakerObserver {
   private hasVisibleMuteBadge(tileEl: HTMLElement): boolean {
     const view = tileEl.ownerDocument.defaultView ?? window;
 
-    // 1. Google Meet's tile mute badge (.JHK7jb.FTMc0c hides .IisKdb and shows the muted icon)
-    const meetMutedBadges = tileEl.querySelectorAll<HTMLElement>('.JHK7jb.FTMc0c');
-    for (const badge of meetMutedBadges) {
-      const style = view.getComputedStyle(badge);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      const rect = badge.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        return true;
-      }
+    // 1. Google Meet's authoritative tile mute class (.JHK7jb.FTMc0c).
+    //    Meet keeps .FTMc0c on .JHK7jb whenever a participant is muted — including when they
+    //    joined already muted or Meet temporarily adds .eLNT1d (display: none) to fade tile chrome.
+    if (tileEl.querySelector('.JHK7jb.FTMc0c')) {
+      return true;
     }
 
-    // 2. Explicit semantic mute indicators inside tile
-    const mutedIndicator = tileEl.querySelector<HTMLElement>(
+    // 2. Explicit semantic mute indicators inside tile (excluding camera controls)
+    const mutedIndicators = tileEl.querySelectorAll<HTMLElement>(
       '[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="is muted" i], [aria-label*="mic is off" i]',
     );
-    if (mutedIndicator) {
-      const mRect = mutedIndicator.getBoundingClientRect();
+    for (const indicator of mutedIndicators) {
+      const label = (indicator.getAttribute('aria-label') ?? '').toLowerCase();
+      if (label.includes('camera') || label.includes('video')) continue;
+      if (indicator.getAttribute('data-is-muted') === 'true') {
+        return true;
+      }
+      const mRect = indicator.getBoundingClientRect();
       if (mRect.width > 0 && mRect.height > 0) {
         return true;
       }

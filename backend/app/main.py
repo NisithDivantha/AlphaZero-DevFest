@@ -2,34 +2,53 @@
 
 from __future__ import annotations
 
+import logging
+import shutil
+from pathlib import Path
 from typing import Annotated
+from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.captions_ws import serve_captions
+from app.config import Settings, get_settings
+from app.container import (
+    get_gemini_service,
+    get_job_runner,
+    get_job_store,
+    get_live_config,
+    get_live_engine,
+    get_pipeline,  # noqa: F401  (re-exported for tests and tooling)
+    get_session_store,
+)
 from app.models.schemas import (
     AskRequest,
     AskResponse,
     FacilitatorPulse,
-    FinalMeetingReport,
     InsightLanguage,
+    JobResponse,
     PulseRequest,
     SessionCreateRequest,
     SessionResponse,
     SessionSetupUpdateRequest,
     SpeakerEventsRequest,
     SpeakerEventsResponse,
-    TrackType,
-    TranscribeChunkResponse,
 )
 from app.services.gemini_service import GeminiService
+from app.services.job_runner import FinalizeJobRunner
+from app.services.jobs import FinalizeParams, JobStore
+from app.services.live_captions import LiveConfig, LiveEngine
 from app.services.session_store import MeetingSession, SessionStore
 
 load_dotenv(override=True)
 
+logger = logging.getLogger(__name__)
+
 app = FastAPI(
-    title="Bilingual Google Meet AI Facilitator API",
+    title="SyncScribe API",
     version="0.1.0",
     description=(
         "Dual-stream English, Sinhala, and Sinhala-English code-switched "
@@ -45,19 +64,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_session_store = SessionStore()
-_gemini_service = GeminiService()
-
-
-def get_session_store() -> SessionStore:
-    """Dependency provider for the in-memory SessionStore."""
-    return _session_store
-
-
-def get_gemini_service() -> GeminiService:
-    """Dependency provider for the GeminiService."""
-    return _gemini_service
-
+logger = logging.getLogger(__name__)
 
 def _require_session(store: SessionStore, session_id: str) -> MeetingSession:
     session = store.get_session(session_id)
@@ -145,80 +152,7 @@ async def ingest_speaker_events(
     return SpeakerEventsResponse(
         session_id=session_id,
         accepted=len(payload.intervals),
-        total_intervals=len(session.speaker_intervals),
-    )
-
-
-@app.post(
-    "/api/sessions/{session_id}/transcribe-chunk",
-    response_model=TranscribeChunkResponse,
-)
-async def transcribe_chunk(
-    session_id: str,
-    audio: Annotated[UploadFile, File(...)],
-    track: Annotated[TrackType, Form(...)],
-    chunk_start_sec: Annotated[float, Form(ge=0.0)],
-    store: Annotated[SessionStore, Depends(get_session_store)],
-    gemini: Annotated[GeminiService, Depends(get_gemini_service)],
-) -> TranscribeChunkResponse:
-    """Transcribe a standalone 15-second local or remote audio chunk and merge chronologically."""
-    session = _require_session(store, session_id)
-    audio_bytes = await audio.read()
-    if not audio_bytes:
-        return TranscribeChunkResponse(
-            session_id=session_id,
-            track=track,
-            chunk_start_sec=chunk_start_sec,
-            segments=[],
-            total_segments=len(session.transcript),
-        )
-
-    mime_type = audio.content_type or "audio/webm"
-    store.add_audio_chunk(
-        session_id,
-        track=track,
-        chunk_start_sec=chunk_start_sec,
-        mime_type=mime_type,
-        data=audio_bytes,
-    )
-
-    recent_context = store.get_recent_context(session_id, limit=2)
-    matching_intervals = store.get_intervals_for_window(
-        session_id,
-        start_sec=chunk_start_sec,
-        end_sec=chunk_start_sec + 15.0,
-    )
-
-    try:
-        new_segments = gemini.transcribe_audio_chunk(
-            audio_bytes=audio_bytes,
-            mime_type=mime_type,
-            track=track,
-            chunk_start_sec=chunk_start_sec,
-            recent_context=recent_context,
-            keywords=session.keywords,
-            speaker_intervals=matching_intervals,
-            local_speaker_name=session.local_speaker_name,
-            participants=session.participants,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini transcription failed: {exc}") from exc
-
-    chunk_tokens = max(0, int(getattr(gemini, "last_usage_tokens", 0) or 0))
-    session.total_tokens_used += chunk_tokens
-
-    merged = store.add_transcript_segments(session_id, new_segments)
-    return TranscribeChunkResponse(
-        session_id=session_id,
-        track=track,
-        chunk_start_sec=chunk_start_sec,
-        segments=merged,
-        total_segments=len(session.transcript),
-        tokens_used=chunk_tokens,
-        total_tokens_used=session.total_tokens_used,
-        clips_sent=len(session.audio_chunks),
+        total_intervals=session.total_intervals,
     )
 
 
@@ -236,7 +170,7 @@ async def generate_pulse(
     try:
         pulse = gemini.generate_facilitator_pulse(
             title=session.title,
-            transcript=session.transcript,
+            transcript=store.get_transcript(session_id),
             agenda=session.agenda,
             keywords=session.keywords,
             output_language=output_language,
@@ -266,7 +200,7 @@ async def ask_meeting(
     try:
         return gemini.answer_meeting_question(
             question=payload.question,
-            transcript=session.transcript,
+            transcript=store.get_transcript(session_id),
             latest_pulse=session.latest_pulse,
             output_language=payload.output_language,
         )
@@ -276,49 +210,107 @@ async def ask_meeting(
         raise HTTPException(status_code=502, detail=f"Gemini Q&A failed: {exc}") from exc
 
 
-@app.post("/api/sessions/{session_id}/finalize", response_model=FinalMeetingReport)
-async def finalize_session(
+def _save_upload(upload: UploadFile | None, dest: Path) -> Path | None:
+    """Stream an upload to disk (never fully in RAM). Returns None for a missing/empty file."""
+    if upload is None:
+        return None
+    with dest.open("wb") as out:
+        shutil.copyfileobj(upload.file, out)
+    if dest.stat().st_size == 0:
+        dest.unlink()
+        return None
+    return dest
+
+
+@app.post(
+    "/api/sessions/{session_id}/finalize",
+    response_model=JobResponse,
+    status_code=202,
+)
+def finalize_session(
     session_id: str,
     store: Annotated[SessionStore, Depends(get_session_store)],
-    gemini: Annotated[GeminiService, Depends(get_gemini_service)],
-    audio: Annotated[UploadFile | None, File()] = None,
+    jobs: Annotated[JobStore, Depends(get_job_store)],
+    runner: Annotated[FinalizeJobRunner, Depends(get_job_runner)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    remote_audio: Annotated[UploadFile | None, File()] = None,
+    local_audio: Annotated[UploadFile | None, File()] = None,
+    remote_audio_offset_sec: Annotated[float, Form(ge=0.0)] = 0.0,
+    local_audio_offset_sec: Annotated[float, Form(ge=0.0)] = 0.0,
     output_language: Annotated[InsightLanguage, Form()] = "Bilingual",
     title: Annotated[str | None, Form()] = None,
-) -> FinalMeetingReport:
-    """Finalize meeting with full audio (or uploaded demo audio) via Gemini File API."""
-    session = _require_session(store, session_id)
+) -> JobResponse:
+    """Save the meeting recordings and start the final transcript job.
 
-    audio_bytes: bytes | None = None
-    audio_mime_type = "audio/webm"
-    if audio is not None:
-        uploaded_bytes = await audio.read()
-        if uploaded_bytes:
-            audio_bytes = uploaded_bytes
-            audio_mime_type = audio.content_type or "audio/webm"
-    else:
-        combined = store.get_combined_audio(session_id)
-        if combined is not None:
-            audio_bytes, audio_mime_type = combined
+    Returns immediately with a job to poll at ``GET /api/jobs/{job_id}``.
+    ``*_audio_offset_sec`` is the session time of each recording's first sample, so audio
+    and DOM speaker events share one timeline.
+    """
+    _require_session(store, session_id)
 
-    report_title = title.strip() if title and title.strip() else session.title
-
+    upload_dir = settings.audio_dir / uuid4().hex[:12]
+    upload_dir.mkdir(parents=True, exist_ok=True)
     try:
-        report = gemini.finalize_meeting(
-            title=report_title,
-            transcript=session.transcript,
-            agenda=session.agenda,
-            keywords=session.keywords,
-            speaker_intervals=session.speaker_intervals,
-            audio_bytes=audio_bytes,
-            audio_mime_type=audio_mime_type,
-            output_language=output_language,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini finalization failed: {exc}") from exc
+        remote_path = _save_upload(remote_audio, upload_dir / "remote.webm")
+        local_path = _save_upload(local_audio, upload_dir / "local.webm")
+    except Exception:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+    if remote_path is None and local_path is None:
+        shutil.rmtree(upload_dir, ignore_errors=True)  # nothing to keep
 
-    if report.clean_transcript:
-        session.transcript = report.clean_transcript
-    store.update_pulse(session_id, report.facilitator)
-    return report
+    job = jobs.create(
+        session_id,
+        FinalizeParams(
+            remote_audio_path=str(remote_path) if remote_path else None,
+            local_audio_path=str(local_path) if local_path else None,
+            remote_audio_offset_sec=remote_audio_offset_sec,
+            local_audio_offset_sec=local_audio_offset_sec,
+            output_language=output_language,
+            title=title.strip() if title and title.strip() else None,
+        ),
+    )
+    runner.submit(job.job_id)
+    return job.to_response()
+
+
+@app.get("/api/jobs/{job_id}", response_model=JobResponse)
+def get_job(job_id: str, jobs: Annotated[JobStore, Depends(get_job_store)]) -> JobResponse:
+    """Poll a finalize job. ``report`` is set once ``status`` is ``succeeded``."""
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    return job.to_response()
+
+
+@app.post("/api/jobs/{job_id}/retry", response_model=JobResponse, status_code=202)
+def retry_job(
+    job_id: str,
+    jobs: Annotated[JobStore, Depends(get_job_store)],
+    runner: Annotated[FinalizeJobRunner, Depends(get_job_runner)],
+) -> JobResponse:
+    """Re-run a failed job from its saved audio."""
+    if jobs.get(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    if not jobs.requeue(job_id):
+        raise HTTPException(status_code=409, detail="Only failed jobs can be retried")
+    runner.submit(job_id)
+    job = jobs.get(job_id)
+    assert job is not None
+    return job.to_response()
+
+
+@app.websocket("/ws/sessions/{session_id}/captions")
+async def captions_socket(
+    websocket: WebSocket,
+    session_id: str,
+    store: Annotated[SessionStore, Depends(get_session_store)],
+    engine: Annotated[LiveEngine, Depends(get_live_engine)],
+    cfg: Annotated[LiveConfig, Depends(get_live_config)],
+) -> None:
+    """Live captions: stream PCM in, receive interim and final captions (see captions_ws)."""
+    meeting = await run_in_threadpool(store.get_session, session_id)
+    if meeting is None:
+        await websocket.close(code=4404, reason="Unknown session")
+        return
+    await serve_captions(websocket, meeting, engine, store, cfg)

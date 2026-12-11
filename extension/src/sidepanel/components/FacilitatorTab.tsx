@@ -305,6 +305,22 @@ export function FacilitatorTab({
               )}
             </section>
 
+            {/* Non-fatal problems from final transcription (e.g. skipped audio chunks) */}
+            {finalReport?.warnings && finalReport.warnings.length > 0 && (
+              <section className="m3-card transcript-warnings" role="status" aria-label="Transcript warnings">
+                <div className="m3-card-header">
+                  <h2 className="m3-card-title">
+                    <span>Transcript notes</span>
+                  </h2>
+                </div>
+                <ul>
+                  {finalReport.warnings.map((warning, idx) => (
+                    <li key={`warn-${idx}`}>{warning}</li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
             {/* Follow-up Email Draft (when finalized) */}
             {finalReport?.follow_up_email && (
               <section className="m3-card" aria-label="Follow-up email preview">

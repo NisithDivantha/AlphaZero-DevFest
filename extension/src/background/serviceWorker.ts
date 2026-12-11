@@ -18,6 +18,7 @@ import type {
   StartRecordingResponse,
   StopRecordingResponse,
 } from '../shared/messages';
+import type { CaptionConnectionState } from '../shared/captions';
 
 const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
 const SESSION_STORAGE_KEY = 'facilitatorRecordingSession';
@@ -36,9 +37,7 @@ interface StoredSessionState {
   isOverlap: boolean;
   localUserName: string | null;
   localUserMuted: boolean;
-  clipsSent: number;
-  inFlightClips: number;
-  totalTokensUsed: number;
+  captionState: CaptionConnectionState;
   noiseReductionEnabled: boolean;
 }
 
@@ -56,9 +55,7 @@ const DEFAULT_SESSION_STATE: StoredSessionState = {
   isOverlap: false,
   localUserName: null,
   localUserMuted: false,
-  clipsSent: 0,
-  inFlightClips: 0,
-  totalTokensUsed: 0,
+  captionState: 'idle',
   noiseReductionEnabled: true,
 };
 
@@ -135,9 +132,9 @@ async function ensureOffscreenDocument(): Promise<void> {
   }
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_DOCUMENT_PATH,
-    reasons: [chrome.offscreen.Reason.USER_MEDIA],
+    reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.AUDIO_PLAYBACK],
     justification:
-      'Capture Google Meet tab audio and local microphone as two separate streams for live bilingual transcription.',
+      'Capture Google Meet tab audio (with playback loopback) and local microphone as two separate streams for live bilingual transcription.',
   });
 }
 
@@ -505,6 +502,13 @@ async function handleStartRecording(
     });
     const initialLocalUserMuted =
       freshSnapshot?.localUserMuted ?? (await getSessionState()).localUserMuted;
+    const initialMutedSpeakers = freshSnapshot?.mutedSpeakers ?? [];
+    const initialSpeakers = freshSnapshot?.speakers ?? [];
+    const initialParticipants = mergeSpeakerNames(
+      freshSnapshot?.participants,
+      initialSpeakers,
+      freshSnapshot?.localUserName ? [freshSnapshot.localUserName] : [],
+    );
 
     const effectiveNoiseReduction =
       noiseReductionEnabled ?? (await getSessionState()).noiseReductionEnabled;
@@ -518,13 +522,23 @@ async function handleStartRecording(
       startedAtMs,
       micEnabled: true,
       localUserMuted: initialLocalUserMuted,
+      ...(freshSnapshot?.localUserName ? { localUserName: freshSnapshot.localUserName } : {}),
       noiseReductionEnabled: effectiveNoiseReduction,
-      activeSpeakers: [],
-      detectedSpeakers: [],
-      isOverlap: false,
-      clipsSent: 0,
-      inFlightClips: 0,
-      totalTokensUsed: 0,
+      activeSpeakers: initialSpeakers,
+      detectedSpeakers: initialParticipants,
+      mutedSpeakers: initialMutedSpeakers,
+      isOverlap: Boolean(freshSnapshot?.isOverlap),
+      captionState: 'idle',
+    });
+
+    broadcastToSidePanel({
+      type: 'ACTIVE_SPEAKERS_LIVE',
+      speakers: initialSpeakers,
+      isOverlap: Boolean(freshSnapshot?.isOverlap),
+      localUserName: freshSnapshot?.localUserName,
+      localUserMuted: initialLocalUserMuted,
+      participants: initialParticipants,
+      mutedSpeakers: initialMutedSpeakers,
     });
 
     await sendToMeetTab(activeTab.id, {
@@ -650,7 +664,7 @@ async function resetToIdle(): Promise<void> {
     micEnabled: false,
     activeSpeakers: [],
     isOverlap: false,
-    inFlightClips: 0,
+    captionState: 'idle',
   });
   await updateActionBadge('idle');
   broadcastToSidePanel({
@@ -758,9 +772,7 @@ chrome.runtime.onMessage.addListener(
             localUserName: current.localUserName,
             localUserMuted: current.localUserMuted,
             isOnMeetTab,
-            clipsSent: current.clipsSent,
-            inFlightClips: current.inFlightClips,
-            totalTokensUsed: current.totalTokensUsed,
+            captionState: current.captionState,
             noiseReductionEnabled: current.noiseReductionEnabled,
           };
           sendResponse(snapshot);
@@ -893,29 +905,23 @@ chrome.runtime.onMessage.addListener(
         return;
       }
 
-      case 'TRANSCRIPT_SEGMENTS_RECEIVED': {
+      case 'CAPTION_UPDATE': {
+        // Captions are display-only here: the backend persists final captions itself.
         broadcastToSidePanel({
-          type: 'TRANSCRIPT_SEGMENTS_RECEIVED',
+          type: 'CAPTION_UPDATE',
           sessionId: message.sessionId,
-          segments: message.segments,
-          track: message.track,
+          caption: message.caption,
         });
         return;
       }
 
-      case 'TRANSCRIPTION_STATS_UPDATED': {
+      case 'CAPTION_STATUS': {
         void (async () => {
-          await setSessionState({
-            clipsSent: message.clipsSent,
-            inFlightClips: message.inFlightClips,
-            totalTokensUsed: message.totalTokensUsed,
-          });
+          await setSessionState({ captionState: message.state });
           broadcastToSidePanel({
-            type: 'TRANSCRIPTION_STATS_UPDATED',
+            type: 'CAPTION_STATUS',
             sessionId: message.sessionId,
-            clipsSent: message.clipsSent,
-            inFlightClips: message.inFlightClips,
-            totalTokensUsed: message.totalTokensUsed,
+            state: message.state,
           });
         })();
         return;
@@ -942,6 +948,7 @@ chrome.runtime.onMessage.addListener(
             type: 'FINALIZATION_PROGRESS',
             sessionId: message.sessionId,
             stage: message.stage,
+            detail: message.detail,
           });
         })();
         return;

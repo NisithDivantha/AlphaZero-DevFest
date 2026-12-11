@@ -8,7 +8,7 @@ const PULSE_AUTO_REFRESH_MS = 60_000;
 interface UseFacilitatorPulseParams {
   sessionId: string | null;
   recordingState: RecordingState;
-  segmentsCount: number;
+  transcriptRevision: number;
   insightLanguage: InsightLanguage;
   onPulseReceived: (pulse: FacilitatorPulse, timestampMs: number) => void;
   showSnackbar: ShowSnackbarFn;
@@ -17,7 +17,7 @@ interface UseFacilitatorPulseParams {
 export function useFacilitatorPulse({
   sessionId,
   recordingState,
-  segmentsCount,
+  transcriptRevision,
   insightLanguage,
   onPulseReceived,
   showSnackbar,
@@ -29,25 +29,25 @@ export function useFacilitatorPulse({
   sessionIdRef.current = sessionId;
   const recordingStateRef = useRef(recordingState);
   recordingStateRef.current = recordingState;
-  const segmentsCountRef = useRef(segmentsCount);
-  segmentsCountRef.current = segmentsCount;
+  const transcriptRevisionRef = useRef(transcriptRevision);
+  transcriptRevisionRef.current = transcriptRevision;
   const insightLanguageRef = useRef(insightLanguage);
   insightLanguageRef.current = insightLanguage;
   const isRefreshingRef = useRef(isRefreshingPulse);
   isRefreshingRef.current = isRefreshingPulse;
-  const lastPulsedSegmentCountRef = useRef(0);
+  const lastPulsedRevisionRef = useRef(0);
   const onPulseReceivedRef = useRef(onPulseReceived);
   onPulseReceivedRef.current = onPulseReceived;
 
   const resetPulseTracking = useCallback(() => {
-    lastPulsedSegmentCountRef.current = 0;
+    lastPulsedRevisionRef.current = 0;
   }, []);
 
   const refreshPulse = useCallback(
     async (silent = false) => {
       const activeSessionId = sessionIdRef.current;
-      const segCount = segmentsCountRef.current;
-      if (!activeSessionId || segCount === 0 || isRefreshingRef.current) return;
+      const revision = transcriptRevisionRef.current;
+      if (!activeSessionId || revision === 0 || isRefreshingRef.current) return;
 
       const lang = insightLanguageRef.current;
       isRefreshingRef.current = true;
@@ -60,7 +60,7 @@ export function useFacilitatorPulse({
         );
         const now = Date.now();
         onPulseReceivedRef.current(nextPulse, now);
-        lastPulsedSegmentCountRef.current = segCount;
+        lastPulsedRevisionRef.current = revision;
         if (recordingStateRef.current === 'recording') {
           setNextPulseAtMs(now + PULSE_AUTO_REFRESH_MS);
         }
@@ -94,8 +94,8 @@ export function useFacilitatorPulse({
     const timer = window.setInterval(() => {
       setNextPulseAtMs(Date.now() + PULSE_AUTO_REFRESH_MS);
       if (
-        segmentsCountRef.current > 0 &&
-        segmentsCountRef.current !== lastPulsedSegmentCountRef.current &&
+        transcriptRevisionRef.current > 0 &&
+        transcriptRevisionRef.current !== lastPulsedRevisionRef.current &&
         !isRefreshingRef.current
       ) {
         void refreshPulse(true);
@@ -107,7 +107,7 @@ export function useFacilitatorPulse({
 
   // Allow the next 60s pulse or manual refresh to regenerate when language changes
   useEffect(() => {
-    lastPulsedSegmentCountRef.current = -1;
+    lastPulsedRevisionRef.current = -1;
   }, [insightLanguage]);
 
   return {

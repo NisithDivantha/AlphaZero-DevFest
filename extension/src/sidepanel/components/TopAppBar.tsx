@@ -48,7 +48,7 @@ export const TopAppBar = memo(function TopAppBar({
           <span className="brand-icon-badge" aria-hidden="true">
             <img src={facilitatorLogoUrl} alt="" width={34} height={34} className="brand-logo" />
           </span>
-          <h1 className="brand-title">Meet AI Facilitator</h1>
+          <h1 className="brand-title">SyncScribe</h1>
         </div>
 
         <div className="top-controls">
