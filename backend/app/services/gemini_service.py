@@ -219,15 +219,10 @@ def _language_directive(output_language: InsightLanguage) -> str:
     )
 
 
-def _resolve_thinking_level(
-    raw: str | None, default: types.ThinkingLevel
-) -> types.ThinkingLevel:
-    """Resolve a thinking-level string into a valid ``types.ThinkingLevel`` enum."""
-    normalized = (raw or "").strip().upper()
-    if not normalized:
-        return default
-    resolved = getattr(types.ThinkingLevel, normalized, None)
-    return resolved if isinstance(resolved, types.ThinkingLevel) else default
+def _resolve_thinking_level(raw: str | None) -> types.ThinkingLevel:
+    """Resolve an env/config thinking level string into a valid ThinkingLevel enum."""
+    normalized = (raw or "HIGH").strip().upper()
+    return getattr(types.ThinkingLevel, normalized, types.ThinkingLevel.HIGH)
 
 
 class GeminiService:
@@ -239,10 +234,7 @@ class GeminiService:
         api_key: str | None = None,
         transcribe_model: str | None = None,
         reasoning_model: str | None = None,
-        final_report_model: str | None = None,
-        fallback_reasoning_model: str | None = None,
-        facilitator_thinking_level: str | None = None,
-        fast_thinking_level: str | None = None,
+        finalize_thinking_level: str | None = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.reasoning_model = (
@@ -265,14 +257,10 @@ class GeminiService:
             or os.getenv("TRANSCRIBE_MODEL", "").strip()
         )
         self.transcribe_model = configured_transcribe or self.reasoning_model
-        self.facilitator_thinking_level = _resolve_thinking_level(
-            facilitator_thinking_level or os.getenv("FACILITATOR_THINKING_LEVEL"),
-            types.ThinkingLevel.HIGH,
+        self.finalize_thinking_level = _resolve_thinking_level(
+            finalize_thinking_level or os.getenv("FINALIZE_THINKING_LEVEL", "HIGH")
         )
-        self.fast_thinking_level = _resolve_thinking_level(
-            fast_thinking_level or os.getenv("FAST_THINKING_LEVEL"),
-            types.ThinkingLevel.HIGH,
-        )
+        self.last_usage_tokens: int = 0
         self._client: genai.Client | None = None
         self._model_cooldown_until: dict[str, float] = {}
 
@@ -527,13 +515,102 @@ class GeminiService:
             f"Final transcript:\n{_format_transcript_for_prompt(transcript)}\n\n"
             "Produce the meeting report JSON."
         )
-        parsed = self.generate_structured(
-            system=FINALIZE_SYSTEM_PROMPT,
-            prompt=prompt,
-            schema=_ReportLLM,
-            model=self.final_report_model,
-            temperature=0.2,
-            thinking_level=self.facilitator_thinking_level,
+
+        uploaded_file = None
+        tmp_path: Path | None = None
+        try:
+            contents: list[object] = []
+            if audio_bytes:
+                normalized_mime = (audio_mime_type or "audio/webm").split(";")[0].strip()
+                suffix = mimetypes.guess_extension(normalized_mime) or ".webm"
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
+                    tmp_file.write(audio_bytes)
+                    tmp_path = Path(tmp_file.name)
+
+                uploaded_file = client.files.upload(
+                    file=str(tmp_path),
+                    config={"mime_type": normalized_mime},
+                )
+                # Poll briefly while the Gemini File API finishes audio ingestion
+                for _ in range(15):
+                    state_name = str(getattr(uploaded_file, "state", "") or "").upper()
+                    if "PROCESSING" not in state_name:
+                        break
+                    time.sleep(1.0)
+                    if getattr(uploaded_file, "name", None):
+                        uploaded_file = client.files.get(name=uploaded_file.name)
+
+                contents.append(uploaded_file)
+
+            contents.append(prompt)
+
+            finalize_config = types.GenerateContentConfig(
+                system_instruction=FINALIZE_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_schema=_FinalizationLLM,
+                temperature=0.2,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=self.finalize_thinking_level,
+                ),
+            )
+
+            try:
+                response = client.models.generate_content(
+                    model=self.reasoning_model,
+                    contents=contents,
+                    config=finalize_config,
+                )
+            except Exception as exc:
+                err_text = str(exc).lower()
+                if "thinking" in err_text and ("400" in err_text or "invalid" in err_text):
+                    logger.warning(
+                        "Model '%s' rejected thinking_level=%s (%s); retrying with default.",
+                        self.reasoning_model,
+                        self.finalize_thinking_level.name,
+                        exc,
+                    )
+                    response = client.models.generate_content(
+                        model=self.reasoning_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=FINALIZE_SYSTEM_PROMPT,
+                            response_mime_type="application/json",
+                            response_schema=_FinalizationLLM,
+                            temperature=0.2,
+                        ),
+                    )
+                else:
+                    raise
+
+            parsed = (
+                response.parsed
+                if isinstance(response.parsed, _FinalizationLLM)
+                else _FinalizationLLM.model_validate_json(response.text or "{}")
+            )
+        finally:
+            if uploaded_file is not None and getattr(uploaded_file, "name", None):
+                try:
+                    client.files.delete(name=uploaded_file.name)
+                except Exception:
+                    logger.warning("Failed to delete temporary Gemini uploaded file", exc_info=True)
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    logger.warning("Failed to remove local temp audio file: %s", tmp_path)
+
+        raw_clean = parsed.clean_transcript or list(transcript)
+        clean_transcript: list[TranscriptSegment] = []
+        for seg in raw_clean:
+            sanitized = sanitize_sinhala_english_text(seg.text)
+            if sanitized:
+                clean_transcript.append(seg.model_copy(update={"text": sanitized}))
+        final_title = parsed.title.strip() or title
+        markdown_export = build_markdown_report(
+            title=final_title,
+            facilitator=parsed.facilitator,
+            clean_transcript=clean_transcript,
+            follow_up_email=parsed.follow_up_email,
         )
         final_title = parsed.title.strip() or title
         return FinalMeetingReport(
